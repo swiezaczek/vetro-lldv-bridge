@@ -416,14 +416,33 @@ internal sealed unsafe class LinuxLldvSysOps : ILldvSysOps
                     return new EdidVerifyPortReport(port, false, "unknown", 0, 0, false, $"g-edid-rc({Marshal.GetLastWin32Error()})");
             }
 
-            // Parse dmesg tail emitted by hdmi_switch_vidioc_g_edid (256-byte dump + EDID Verify [ OK ])
+            // Check kernel-populated userspace buffer first, then fall back to dmesg parsing
             var dm = RunProcess("/bin/dmesg", Array.Empty<string>(), 2500);
+            bool verifyOk = !string.IsNullOrEmpty(dm.Stdout) &&
+                            dm.Stdout.Contains("EDID Verify --------------> [ OK ]", StringComparison.Ordinal);
+            var fromBuf = ParseRawEdidBuffer(buf, port, verifyOk);
+            if (fromBuf != null)
+                return fromBuf;
             return ParseDmesgEdidReport(dm.Stdout, port);
         }
         finally
         {
             NativeClose(fd);
         }
+    }
+
+    internal static EdidVerifyPortReport? ParseRawEdidBuffer(byte[]? buf, int logicalPort, bool verifyOkInDmesg)
+    {
+        if (buf == null || buf.Length < 256)
+            return null;
+        if (buf[0] != 0x00 || buf[1] != 0xFF || buf[2] != 0xFF || buf[3] != 0xFF ||
+            buf[4] != 0xFF || buf[5] != 0xFF || buf[6] != 0xFF || buf[7] != 0x00)
+            return null;
+        byte extFlag = buf[0x7E];
+        byte b1DtdOff = buf[128 + 2];
+        string mode = (extFlag >= 0x03 && b1DtdOff >= 0x70) ? "2.1FS"
+            : (b1DtdOff < 0x70 ? "2.0" : (extFlag >= 0x03 ? "2.1FS" : "2.0"));
+        return new EdidVerifyPortReport(logicalPort, true, mode, extFlag, b1DtdOff, verifyOkInDmesg, "");
     }
 
     /// <summary>
@@ -445,7 +464,26 @@ internal sealed unsafe class LinuxLldvSysOps : ILldvSysOps
         string tail = dmesgText.Substring(idx + marker.Length);
         var hdrMatch = Regex.Match(tail, @"(?i)\b00\s+ff\s+ff\s+ff\s+ff\s+ff\s+ff\s+00\b");
         if (!hdrMatch.Success)
+        {
+            // PontusM retail kernels omit raw hex dump on VIDIOC_G_EDID but emit a structured summary on EdidTask load:
+            // "[HDMIRX][Port3] EDID : is_header_valid(1) is_checksum_valid(1) ext_blk(3) ..."
+            var sumMatches = Regex.Matches(
+                dmesgText,
+                $@"\[HDMIRX\]\[Port{physPort}\]\s+EDID\s*:\s*is_header_valid\((\d+)\)\s+is_checksum_valid\((\d+)\)\s+ext_blk\((\d+)\)");
+            if (sumMatches.Count > 0)
+            {
+                var m = sumMatches[sumMatches.Count - 1];
+                bool hdrOk = m.Groups[1].Value == "1";
+                bool csumOk = m.Groups[2].Value == "1";
+                byte extBlk = byte.TryParse(m.Groups[3].Value, out byte eb) ? eb : (byte)0;
+                if (hdrOk && csumOk)
+                {
+                    string summaryMode = extBlk >= 3 ? "2.1FS" : "2.0";
+                    return new EdidVerifyPortReport(logicalPort, true, summaryMode, extBlk, 0, verifyOk, "");
+                }
+            }
             return new EdidVerifyPortReport(logicalPort, false, "unknown", 0, 0, verifyOk, "edid-header-not-found");
+        }
 
         string hexRegion = tail.Substring(hdrMatch.Index);
         var bytes = new List<byte>(256);

@@ -94,6 +94,7 @@ internal sealed class LldvController
 
     private bool _mounted;
     private string _appliedTreeSha256 = "";
+    private string _appliedConfigKey = "";
     private int _reloadCount;
     private DateTime _lastReloadUtc = DateTime.MinValue;
     private DateTime? _awakeSinceUtc;
@@ -109,6 +110,9 @@ internal sealed class LldvController
         {
             _mounted = persisted.Mounted && _sys.IsFirmwareBindMounted();
             _appliedTreeSha256 = _mounted ? (persisted.AppliedTreeSha256 ?? "") : "";
+            _appliedConfigKey = _mounted
+                ? BuildEdidConfigKey(persisted.TargetPorts ?? Array.Empty<int>(), persisted.VsvdbHex ?? "", persisted.Promote20ExtFlag)
+                : "";
             _reloadCount = Math.Max(0, persisted.ReloadCount);
             if (DateTime.TryParse(persisted.LastReloadUtc, out var dt))
                 _lastReloadUtc = dt.ToUniversalTime();
@@ -184,27 +188,15 @@ internal sealed class LldvController
         if (!_awakeSinceUtc.HasValue)
             _awakeSinceUtc = nowUtc;
 
-        bool needApply = !_mounted || !_sys.IsFirmwareBindMounted();
-        // Stage tree purely in RAM to compute deterministic hash BEFORE ever deciding to trigger DATA_RELOAD!
-        if (!_sys.EnsureStockSnapshot(out string stockDir, out string snapErr))
-        {
-            _snapshot = MakeSnapshot(cfg, prof, vsvdbHex, drmHex, ports, "error", snapErr, activePort, pmState);
-            return _snapshot;
-        }
-
-        var staged = _sys.BuildStagedEdidTree(stockDir, ports, vsvdb, cfg.Promote20ExtFlag);
-        if (!staged.Ok)
-        {
-            _snapshot = MakeSnapshot(cfg, prof, vsvdbHex, drmHex, ports, "error", staged.Error, activePort, pmState);
-            return _snapshot;
-        }
-
-        if (!string.Equals(staged.TreeSha256, _appliedTreeSha256, StringComparison.Ordinal))
-            needApply = true;
+        string edidConfigKey = BuildEdidConfigKey(ports, vsvdbHex, cfg.Promote20ExtFlag);
+        bool isMountedNow = _mounted && _sys.IsFirmwareBindMounted();
+        bool needApply = !isMountedNow ||
+                         string.IsNullOrEmpty(_appliedTreeSha256) ||
+                         !string.Equals(edidConfigKey, _appliedConfigKey, StringComparison.Ordinal);
 
         if (needApply)
         {
-            if ((nowUtc - _awakeSinceUtc.Value).TotalSeconds < WakeSettleSeconds && _reloadCount == 0 && !_mounted)
+            if ((nowUtc - _awakeSinceUtc.Value).TotalSeconds < WakeSettleSeconds && _reloadCount == 0 && !isMountedNow)
             {
                 _snapshot = MakeSnapshot(cfg, prof, vsvdbHex, drmHex, ports, "standby-wait", "wake-settle", activePort, pmState);
                 return _snapshot;
@@ -219,7 +211,7 @@ internal sealed class LldvController
             if (isStopping != null && isStopping())
                 return _snapshot;
 
-            string? applyErr = ApplyStagedUnderLock(staged, cfg, prof, vsvdbHex, ports, activePort, nowUtc);
+            string? applyErr = ApplyConfigUnderLock(cfg, prof, vsvdb, vsvdbHex, ports, edidConfigKey, isMountedNow, activePort, nowUtc);
             if (!string.IsNullOrEmpty(applyErr))
             {
                 _snapshot = MakeSnapshot(cfg, prof, vsvdbHex, drmHex, ports, "error", applyErr, activePort, pmState);
@@ -246,12 +238,19 @@ internal sealed class LldvController
         return _snapshot;
     }
 
-    private string? ApplyStagedUnderLock(
-        StagedEdidTreeResult staged,
+    private static string BuildEdidConfigKey(int[] ports, string vsvdbHex, bool promote20ExtFlag)
+    {
+        return string.Join(",", ports) + "|" + (vsvdbHex ?? "") + "|" + (promote20ExtFlag ? "1" : "0");
+    }
+
+    private string? ApplyConfigUnderLock(
         LldvConfig cfg,
         DisplayProfile prof,
+        byte[] vsvdb,
         string vsvdbHex,
         int[] ports,
+        string edidConfigKey,
+        bool wasMounted,
         int? activePort,
         DateTime nowUtc)
     {
@@ -260,30 +259,50 @@ internal sealed class LldvController
 
         using (lk)
         {
+            // Never delete/recreate StageDirPath while /lib/firmware/hdmiedid is still bind-mounted to it (avoids //deleted mount)
+            if (wasMounted || _sys.IsFirmwareBindMounted())
+            {
+                _sys.UnmountFirmwareDir(out _);
+                _mounted = _sys.IsFirmwareBindMounted();
+            }
+
+            if (!_sys.EnsureStockSnapshot(out string stockDir, out string snapErr))
+                return snapErr;
+
+            var staged = _sys.BuildStagedEdidTree(stockDir, ports, vsvdb, cfg.Promote20ExtFlag);
+            if (!staged.Ok)
+                return staged.Error;
+
             if (!_sys.BindMountStagedTree(staged.StagedRootDir, out string mntErr))
                 return "bind-mount-failed:" + mntErr;
 
             _mounted = true;
 
-            if (!RunGuardedDataReloadAndOptionalHpd(
-                activePort: cfg.AutoHpd && activePort.HasValue && ports.Contains(activePort.Value) ? activePort : null,
-                earcPort: cfg.EarcPort,
-                hpdDelayMs: cfg.HpdDelayMs,
-                out string reloadErr,
-                out bool hpdDone))
+            bool treeChanged = !string.Equals(staged.TreeSha256, _appliedTreeSha256, StringComparison.Ordinal);
+            if (!wasMounted || treeChanged)
             {
-                // Roll back mount cleanly on reload failure so TV never sits in half-applied state
-                _sys.UnmountFirmwareDir(out _);
-                _mounted = _sys.IsFirmwareBindMounted();
-                return reloadErr;
+                if (!RunGuardedDataReloadAndOptionalHpd(
+                    activePort: cfg.AutoHpd && activePort.HasValue && ports.Contains(activePort.Value) ? activePort : null,
+                    earcPort: cfg.EarcPort,
+                    hpdDelayMs: cfg.HpdDelayMs,
+                    out string reloadErr,
+                    out bool hpdDone))
+                {
+                    // Roll back mount cleanly on reload failure so TV never sits in half-applied state
+                    _sys.UnmountFirmwareDir(out _);
+                    _mounted = _sys.IsFirmwareBindMounted();
+                    return reloadErr;
+                }
+
+                _appliedTreeSha256 = staged.TreeSha256;
+                _reloadCount++;
+                _lastReloadUtc = nowUtc;
+                _hpdRefreshedPorts.Clear();
+                if (hpdDone && activePort.HasValue)
+                    _hpdRefreshedPorts.Add(activePort.Value);
             }
 
-            _appliedTreeSha256 = staged.TreeSha256;
-            _reloadCount++;
-            _lastReloadUtc = nowUtc;
-            _hpdRefreshedPorts.Clear();
-            if (hpdDone && activePort.HasValue)
-                _hpdRefreshedPorts.Add(activePort.Value);
+            _appliedConfigKey = edidConfigKey;
 
             _sys.WritePersistedState(new PersistedEdidState
             {
@@ -470,6 +489,7 @@ internal sealed class LldvController
         }
 
         _appliedTreeSha256 = "";
+        _appliedConfigKey = "";
         _hpdRefreshedPorts.Clear();
         _sys.DeletePersistedStateAndStaging();
         return ok;
