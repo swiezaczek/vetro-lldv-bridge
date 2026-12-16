@@ -16,6 +16,7 @@ namespace LldvBridge
         public static int ProcessId => Process.GetCurrentProcess().Id;
 
         private static readonly char[] HexUpper = "0123456789ABCDEF".ToCharArray();
+        private static readonly char[] HexLower = "0123456789abcdef".ToCharArray();
 
         public static string ToHexUpper(ReadOnlySpan<byte> bytes)
         {
@@ -25,6 +26,18 @@ namespace LldvBridge
                 byte b = bytes[i];
                 chars[i * 2] = HexUpper[b >> 4];
                 chars[i * 2 + 1] = HexUpper[b & 0x0F];
+            }
+            return new string(chars);
+        }
+
+        public static string ToHexLower(ReadOnlySpan<byte> bytes)
+        {
+            char[] chars = new char[bytes.Length * 2];
+            for (int i = 0; i < bytes.Length; i++)
+            {
+                byte b = bytes[i];
+                chars[i * 2] = HexLower[b >> 4];
+                chars[i * 2 + 1] = HexLower[b & 0x0F];
             }
             return new string(chars);
         }

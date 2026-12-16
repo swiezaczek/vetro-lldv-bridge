@@ -325,6 +325,24 @@ function createHelperManager(opts) {
         });
     }
 
+    function stage2Preflight() {
+        return ensureExec().then(function () {
+            var runCmd = 'DOTNET_EnableDiagnostics=0 COMPlus_EnableDiagnostics=0 ' + DOTNET_BIN + ' ' + DLL_PATH + ' --stage2-preflight';
+            var cmd = 'if [ -f ' + DLL_PATH + ' ]; then ' + runCmd + '; else echo \'{"ok":false,"error":"helper-not-staged"}\'; fi';
+            return execFn(cmd, 12000).then(function (r) {
+                var parsed = parseJsonLine(r && r.stdout);
+                if (parsed && parsed.error === 'helper-not-staged') {
+                    return extractBinary().then(function () {
+                        return execFn(runCmd, 12000);
+                    }).then(function (r2) {
+                        return parseJsonLine(r2 && r2.stdout) || { ok: false, error: 'unparseable-preflight-reply' };
+                    });
+                }
+                return parsed || { ok: false, error: 'unparseable-preflight-reply' };
+            });
+        });
+    }
+
     function encodeVsvdb(cfg) {
         return ensureExec().then(function () {
             var norm = configLib.normalize(cfg || {});
@@ -391,6 +409,7 @@ function createHelperManager(opts) {
         readStatus: readStatus,
         triggerManualHpd: triggerManualHpd,
         verifyEdid: verifyEdid,
+        stage2Preflight: stage2Preflight,
         encodeVsvdb: encodeVsvdb,
         restoreNow: restoreNow,
         stopAndCleanup: stopAndCleanup

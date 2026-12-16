@@ -14,7 +14,8 @@ var DEFAULTS = {
     promote20ExtFlag: false,
     autoHpd: true,
     hpdDelayMs: 1500,
-    drmInfoFrameMode: 'off'
+    drmInfoFrameMode: 'off',
+    drmLatchMs: 1000
 };
 
 var VALID_PRESETS = ['s90c-1000', 's90c-1100', 's90c-1300', 's90c-1500', 'custom'];
@@ -103,6 +104,10 @@ function normalize(raw) {
         raw.hpdDelayMs !== undefined ? raw.hpdDelayMs : DEFAULTS.hpdDelayMs,
         500, 3000, DEFAULTS.hpdDelayMs
     ));
+    var drmLatchMs = Math.round(clampNumber(
+        raw.drmLatchMs !== undefined ? raw.drmLatchMs : DEFAULTS.drmLatchMs,
+        200, 5000, DEFAULTS.drmLatchMs
+    ));
 
     return {
         enabled: raw.enabled === true,
@@ -118,7 +123,8 @@ function normalize(raw) {
         promote20ExtFlag: raw.promote20ExtFlag === true,
         autoHpd: raw.autoHpd !== false,
         hpdDelayMs: hpdDelayMs,
-        drmInfoFrameMode: drmMode
+        drmInfoFrameMode: drmMode,
+        drmLatchMs: drmLatchMs
     };
 }
 

@@ -26,6 +26,10 @@ internal sealed class FakeLldvSysOps : ILldvSysOps
     public string StageRootDir { get; set; }
     public PersistedEdidState? Persisted { get; set; }
     public bool Stage2Loaded { get; set; }
+    public bool KernelModulesPresent { get; set; } = true;
+    public SdpHdmiDiscoveryPlan? InjectedStage2Plan { get; set; }
+    public int InjectedLoadErrno { get; set; } = 0;
+    public int InjectedUnloadErrno { get; set; } = 0;
 
     public int PmGetCount { get; private set; }
     public int PmPutCount { get; private set; }
@@ -34,6 +38,10 @@ internal sealed class FakeLldvSysOps : ILldvSysOps
     public int UnmountCount { get; private set; }
     public int LockAcquireCount { get; private set; }
     public int LockReleaseCount { get; private set; }
+    public int Stage2DiscoverCount { get; private set; }
+    public int Stage2LoadCount { get; private set; }
+    public int Stage2UnloadCount { get; private set; }
+    public byte[]? LastLoadedKoBytes { get; private set; }
     public List<int> HpdPulsedPorts { get; } = new();
     public List<int> HpdBlockedEarcPorts { get; } = new();
 
@@ -146,7 +154,44 @@ internal sealed class FakeLldvSysOps : ILldvSysOps
     public void WritePersistedState(PersistedEdidState state) => Persisted = state;
     public void DeletePersistedStateAndStaging() => Persisted = null;
     public bool IsKernelModuleLoaded(string modName) => Stage2Loaded;
-    public bool TryUnloadKernelModule(string modName, out int errno) { Stage2Loaded = false; errno = 0; return true; }
+    public bool TryLoadKernelModule(string modName, byte[] koBytes, out int errno)
+    {
+        Stage2LoadCount++;
+        LastLoadedKoBytes = koBytes;
+        if (InjectedLoadErrno != 0)
+        {
+            errno = InjectedLoadErrno;
+            return false;
+        }
+        Stage2Loaded = true;
+        errno = 0;
+        return true;
+    }
+    public bool TryUnloadKernelModule(string modName, out int errno)
+    {
+        if (InjectedUnloadErrno != 0 && Stage2Loaded)
+        {
+            errno = InjectedUnloadErrno;
+            return false;
+        }
+        if (Stage2Loaded) Stage2UnloadCount++;
+        Stage2Loaded = false;
+        errno = 0;
+        return true;
+    }
+    public bool TryResolveKernelModulePaths(out string cmacPath, out string sdpHdmiPath)
+    {
+        if (!KernelModulesPresent) { cmacPath = ""; sdpHdmiPath = ""; return false; }
+        cmacPath = @"E:\tmp\hdmi_ref\cmac.ko";
+        sdpHdmiPath = @"E:\tmp\hdmi_ref\sdp_hdmi.ko";
+        return true;
+    }
+    public SdpHdmiDiscoveryPlan DiscoverStage2Kernel(string cmacPath, string sdpHdmiPath)
+    {
+        Stage2DiscoverCount++;
+        if (InjectedStage2Plan != null) return InjectedStage2Plan;
+        return SdpHdmiDiscovery.DiscoverFromFiles(cmacPath, sdpHdmiPath, computeSha256: true);
+    }
 
     private sealed class ActionDispose : IDisposable
     {
@@ -265,8 +310,23 @@ internal static class Program
         return dir;
     }
 
-    public static int Main()
+    public static int Main(string[] args)
     {
+        if (args.Length >= 2 && args[0] == "--dump-ko")
+        {
+            string outDir = args[1];
+            Directory.CreateDirectory(outDir);
+            var plan = SdpHdmiDiscovery.DiscoverFromFiles(@"E:\tmp\hdmi_ref\cmac.ko", @"E:\tmp\hdmi_ref\sdp_hdmi.ko", computeSha256: true);
+            if (!plan.Ok) { Console.Error.WriteLine("Discovery failed: " + plan.FailClosedReason); return 1; }
+            var prof = DisplayProfile.FromPreset("s90c-1000");
+            byte[] drm27 = VsvdbCodec.BuildHdr10DrmInfoFrame27(prof);
+            File.WriteAllBytes(Path.Combine(outDir, "vldv_drm_auto.ko"),
+                DrmKoHollower.BuildDrmModule(plan, new DrmKoOptions(DrmHookMode.AutoLldv, drm27, new[] { 1, 2, 4 }, 3, 1000)));
+            File.WriteAllBytes(Path.Combine(outDir, "vldv_drm_force.ko"),
+                DrmKoHollower.BuildDrmModule(plan, new DrmKoOptions(DrmHookMode.ForceHdr10, drm27, new[] { 1, 2, 4 }, 3, 1000)));
+            Console.WriteLine("DUMPED KO OK");
+            return 0;
+        }
         Test("VsvdbCodec encodes & decodes S90C 1000/1100/1300/1500 nit presets bit-exactly", () =>
         {
             var p1000 = DisplayProfile.FromPreset("s90c-1000");
@@ -562,6 +622,304 @@ internal static class Program
             var rep = LinuxLldvSysOps.ParseDmesgEdidReport(sb.ToString(), logicalPort: 1);
             Assert(rep.ReadOk && rep.VerifyOkInDmesg, $"parsed ok ({rep.Error})");
             Assert(rep.DetectedMode == "2.1FS" && rep.Block0ExtFlag == 0x03 && rep.Block1DtdOff == 0x75, "detected 2.1FS");
+        });
+
+        Test("Stage 2 SdpHdmiDiscovery discovers exact S90C offsets on real cmac.ko + sdp_hdmi.ko (zero hardcoded hashes)", () =>
+        {
+            string cmacPath = @"E:\tmp\hdmi_ref\cmac.ko";
+            string sdpPath = @"E:\tmp\hdmi_ref\sdp_hdmi.ko";
+            Assert(File.Exists(cmacPath) && File.Exists(sdpPath), "pulled S90C kernel fixtures exist");
+
+            var plan = SdpHdmiDiscovery.DiscoverFromFiles(cmacPath, sdpPath, computeSha256: true);
+            Assert(plan.Ok, $"discovery ok (reason={plan.FailClosedReason})");
+            Assert(plan.Vermagic.Contains("ARMv7", StringComparison.Ordinal), "ARMv7 vermagic");
+            Assert(plan.ThisModuleSize >= 0x100 && plan.ThisModuleNameOffset > 0, "donor struct module layout");
+            Assert(plan.AnchorSymOff == 0x000e0u, $"anchor off 0x{plan.AnchorSymOff:x}");
+            Assert(plan.DrmHookOff == 0x088a4u, $"hook off 0x{plan.DrmHookOff:x}");
+            Assert(plan.ExpectedHookInsn == 0xE3510006u, $"hook insn 0x{plan.ExpectedHookInsn:x}");
+            Assert(plan.DrmCopyPreambleOff == 0x087f4u, $"copy preamble off 0x{plan.DrmCopyPreambleOff:x}");
+            Assert(plan.ExpectedCopyPreambleInsn == 0xE51B2054u, $"copy preamble insn 0x{plan.ExpectedCopyPreambleInsn:x}");
+            Assert(plan.ArmCopyToUserCallOff == 0x088d8u, $"arm_copy_to_user off 0x{plan.ArmCopyToUserCallOff:x}");
+            Assert(plan.DrmCopyPreambleOff < plan.ArmCopyToUserCallOff, "copy preamble strictly before arm_copy_to_user");
+            Assert(plan.HdmiStructReg == 9 && plan.HrxCoreFieldOff == 0x42cu, "hrx_core_p at sb+0x42c");
+            Assert(plan.PortNumFpNegOff == 0x60u && plan.PortOffFpNegOff == 0x64u && plan.PacketSizeFpNegOff == 0x54u, "fp slots");
+            Assert(plan.NoDrmInfoOff == 0x850du && plan.IsStateNormalOff == 0x8656u && plan.DrmDataOff == 0x819cu, "port_info offsets");
+            Assert(plan.HdmiRegsOff == 0x22e04u && plan.PortRegShift == 15, "hdmi_regs + port<<15");
+            Assert(plan.VsifPb0RegOff == 0x11e4u && plan.VsifPb1RegOff == 0x11e8u, "Synopsys VSIF PB0/PB1");
+            Assert(plan.HasIsOclGuard && plan.HrxIsOclOffset == 0x0au, "is_ocl guard discovered");
+            Assert(plan.HasEarcPortGuard && plan.HrxEarcPortTotalOff == 0x229a8u, "earc_port_on_board guard discovered");
+        });
+
+        Test("Stage 2 SdpHdmiDiscovery fails closed on One Connect, missing anchor, mutated ELF, and unsupported arch", () =>
+        {
+            string cmacPath = @"E:\tmp\hdmi_ref\cmac.ko";
+            string sdpPath = @"E:\tmp\hdmi_ref\sdp_hdmi.ko";
+            string ocPath = @"E:\tmp\hdmi_ref\neg_tests\sdp_oc.ko";
+            string nolpPath = @"E:\tmp\hdmi_ref\neg_tests\sdp_nolp.ko";
+            Assert(File.Exists(ocPath) && File.Exists(nolpPath), "negative fixtures exist");
+
+            var pOc = SdpHdmiDiscovery.DiscoverFromFiles(cmacPath, ocPath, computeSha256: false);
+            Assert(!pOc.Ok && pOc.FailClosedReason == "one-connect-unsupported", $"One Connect blocked ({pOc.FailClosedReason})");
+
+            var pNolp = SdpHdmiDiscovery.DiscoverFromFiles(cmacPath, nolpPath, computeSha256: false);
+            Assert(!pNolp.Ok && pNolp.FailClosedReason == "sdp-anchor-missing", $"missing anchor blocked ({pNolp.FailClosedReason})");
+
+            byte[] cmacBytes = File.ReadAllBytes(cmacPath);
+            byte[] sdpOrig = File.ReadAllBytes(sdpPath);
+
+            // Locate .text file offset so we can mutate exact ARM instructions
+            uint textFileOff;
+            using (var rdr = KoElfStreamReader.OpenBytes(sdpOrig, false, out string openErr))
+            {
+                Assert(rdr != null, openErr);
+                textFileOff = rdr!.FindSection(".text")!.Offset;
+            }
+
+            // Mutate cmp r1, #6 at 0x088a4 -> NOP (0xE1A00000)
+            byte[] mutHook = (byte[])sdpOrig.Clone();
+            BinaryPrimitives.WriteUInt32LittleEndian(mutHook.AsSpan((int)(textFileOff + 0x088a4u), 4), 0xE1A00000u);
+            var pMutHook = SdpHdmiDiscovery.DiscoverFromBytes(cmacBytes, mutHook, computeSha256: false);
+            Assert(!pMutHook.Ok && pMutHook.FailClosedReason == "sdp-drm-hook-site-mismatch", $"mutated hook blocked ({pMutHook.FailClosedReason})");
+
+            // Mutate copy_to_user preamble at 0x087f4 -> NOP
+            byte[] mutPre = (byte[])sdpOrig.Clone();
+            BinaryPrimitives.WriteUInt32LittleEndian(mutPre.AsSpan((int)(textFileOff + 0x087f4u), 4), 0xE1A00000u);
+            var pMutPre = SdpHdmiDiscovery.DiscoverFromBytes(cmacBytes, mutPre, computeSha256: false);
+            Assert(!pMutPre.Ok && pMutPre.FailClosedReason == "sdp-copy-preamble-mismatch", $"mutated preamble blocked ({pMutPre.FailClosedReason})");
+
+            // Mutate VSIF PB1 movw #0x11e8 at 0x25f48 -> NOP
+            byte[] mutVsif = (byte[])sdpOrig.Clone();
+            BinaryPrimitives.WriteUInt32LittleEndian(mutVsif.AsSpan((int)(textFileOff + 0x25f48u), 4), 0xE1A00000u);
+            var pMutVsif = SdpHdmiDiscovery.DiscoverFromBytes(cmacBytes, mutVsif, computeSha256: false);
+            Assert(!pMutVsif.Ok && pMutVsif.FailClosedReason == "sdp-vsif-regs-mismatch", $"mutated VSIF blocked ({pMutVsif.FailClosedReason})");
+
+            // Fake ELF64 / AArch64 header rejected
+            byte[] fakeArm64 = (byte[])cmacBytes.Clone();
+            fakeArm64[4] = 2; // ELFCLASS64
+            BinaryPrimitives.WriteUInt16LittleEndian(fakeArm64.AsSpan(18, 2), KoElfConst.EM_AARCH64);
+            var pArm64 = SdpHdmiDiscovery.DiscoverFromBytes(fakeArm64, sdpOrig, computeSha256: false);
+            Assert(!pArm64.Ok && pArm64.FailClosedReason == "unsupported-arch-aarch64", $"ELF64/AArch64 blocked ({pArm64.FailClosedReason})");
+
+            // Bad magic rejected
+            var pBad = SdpHdmiDiscovery.DiscoverFromBytes(new byte[64], sdpOrig, computeSha256: false);
+            Assert(!pBad.Ok && pBad.FailClosedReason.Contains("bad-elf-magic", StringComparison.Ordinal), $"bad magic blocked ({pBad.FailClosedReason})");
+
+            // Donor cmac.ko with __versions (CONFIG_MODVERSIONS=y) rejected fail-closed
+            byte[] modverCmac = (byte[])cmacBytes.Clone();
+            byte[] oldSecName = Encoding.ASCII.GetBytes(".gnu_debuglink\0");
+            byte[] newSecName = Encoding.ASCII.GetBytes("__versions\0\0\0\0\0");
+            int secNameIdx = modverCmac.AsSpan().IndexOf(oldSecName);
+            Assert(secNameIdx > 0, "found donor .gnu_debuglink section name");
+            newSecName.CopyTo(modverCmac, secNameIdx);
+            var pModver = SdpHdmiDiscovery.DiscoverFromBytes(modverCmac, sdpOrig, computeSha256: false);
+            Assert(!pModver.Ok && pModver.FailClosedReason == "cmac-modversions-unsupported", $"modversions blocked ({pModver.FailClosedReason})");
+        });
+
+        Test("Stage 2 DrmKoHollower emits valid ARMv7 ET_REL vldv_drm.ko (auto-lldv & force-hdr10) with strict eARC exclusion", () =>
+        {
+            var plan = SdpHdmiDiscovery.DiscoverFromFiles(@"E:\tmp\hdmi_ref\cmac.ko", @"E:\tmp\hdmi_ref\sdp_hdmi.ko", computeSha256: true);
+            Assert(plan.Ok, plan.FailClosedReason);
+
+            // Physical port mask check (HDMI 3 ALWAYS stripped in both reversed and direct wiring)
+            DrmKoHollower.ComputePhysicalPortMasks(new[] { 1, 2, 3, 4 }, earcPort: 3, out uint revMask, out uint dirMask);
+            Assert(revMask == 0x0Du && (revMask & (1u << 1)) == 0, $"reversed mask excludes phys Port[1] eARC (0x{revMask:x})");
+            Assert(dirMask == 0x0Bu && (dirMask & (1u << 2)) == 0, $"direct mask excludes phys Port[2] eARC (0x{dirMask:x})");
+
+            var prof = DisplayProfile.FromPreset("s90c-1300", maxCll: 1400, maxFall: 450);
+            byte[] drm27 = VsvdbCodec.BuildHdr10DrmInfoFrame27(prof);
+
+            foreach (var mode in new[] { DrmHookMode.AutoLldv, DrmHookMode.ForceHdr10 })
+            {
+                byte[] ko = DrmKoHollower.BuildDrmModule(plan, new DrmKoOptions(mode, drm27, new[] { 1, 2, 4 }, EarcPort: 3, LatchMs: 1200));
+                Assert(ko.Length > 1000 && ko.Length < 16384, $"reasonable .ko size ({ko.Length} B)");
+                Assert(BinaryPrimitives.ReadUInt32LittleEndian(ko.AsSpan(36, 4)) == 0x05000000u, "EF_ARM_EABI_VER5");
+
+                using var rdr = KoElfStreamReader.OpenBytes(ko, false, out string err);
+                Assert(rdr != null, $"emitted .ko parses cleanly ({err})");
+                Assert(rdr!.ElfType == KoElfConst.ET_REL && rdr.Machine == KoElfConst.EM_ARM, "ET_REL EM_ARM");
+                Assert(rdr.FindSection(".plt") != null && rdr.FindSection(".init.plt") != null, "CONFIG_ARM_MODULE_PLTS sections present");
+
+                // .modinfo check
+                var mi = rdr.ParseModInfo();
+                Assert(mi.Any(kv => kv.Key == "license" && kv.Value == "GPL"), "license=GPL");
+                Assert(mi.Any(kv => kv.Key == "name" && kv.Value == "vldv_drm"), "name=vldv_drm");
+                Assert(mi.Any(kv => kv.Key == "vermagic" && kv.Value == plan.Vermagic), "exact donor vermagic");
+
+                // .gnu.linkonce.this_module size, name, and BOTH init_module + cleanup_module relocs
+                var tmSec = rdr.FindSection(".gnu.linkonce.this_module")!;
+                Assert(tmSec.Size == plan.ThisModuleSize, "exact donor this_module size");
+                byte[] tmBytes = rdr.ReadSectionBytes(tmSec);
+                Assert(KoElfStreamReader.ReadNullTermAscii(tmBytes, plan.ThisModuleNameOffset) == "vldv_drm", "module name at donor offset");
+                bool sawInitRel = false, sawExitRel = false;
+                rdr.ScanRelocations(tmSec.Index, (rOff, symIdx, relType) =>
+                {
+                    Assert(relType == KoElfConst.R_ARM_ABS32, "this_module reloc is R_ARM_ABS32");
+                    Assert(rdr.ReadSymbolInfo(symIdx, out string sName, out _, out _), "sym readable");
+                    if (sName == "init_module" && rOff == plan.ThisModuleInitOffset) sawInitRel = true;
+                    if (sName == "cleanup_module" && rOff == plan.ThisModuleExitOffset) sawExitRel = true;
+                });
+                Assert(sawInitRel && sawExitRel, "both init_module & cleanup_module relocs present");
+
+                // .symtab strict STB_LOCAL before STB_GLOBAL check
+                var symSec = rdr.FindSection(".symtab")!;
+                uint firstGlobal = symSec.Info;
+                bool seenGlobal = false;
+                rdr.ScanSymbols((idx, _, _, _, info, _) =>
+                {
+                    byte bind = (byte)(info >> 4);
+                    if (idx < firstGlobal) Assert(bind == 0, $"sym[{idx}] before sh_info must be STB_LOCAL");
+                    else { seenGlobal = true; Assert(bind == 1, $"sym[{idx}] at/after sh_info must be STB_GLOBAL"); }
+                });
+                Assert(seenGlobal, "has global symbols");
+
+                // .rel.text external symbol audit
+                var textSec = rdr.FindSection(".text")!;
+                var extSyms = new HashSet<string>(StringComparer.Ordinal);
+                rdr.ScanRelocations(textSec.Index, (_, symIdx, _) =>
+                {
+                    if (rdr.ReadSymbolInfo(symIdx, out string sName, out ushort shndx, out _) && shndx == 0)
+                        extSyms.Add(sName);
+                });
+                Assert(extSyms.Contains("tztv_hdmi_stc_earc_arc_loopback_ctrl"), "anchor reloc");
+                Assert(extSyms.Contains("probe_kernel_write") && extSyms.Contains("v7_flush_kern_cache_all") && extSyms.Contains("msleep"), "core kernel relocs");
+                if (mode == DrmHookMode.AutoLldv)
+                    Assert(extSyms.Contains("jiffies") && extSyms.Contains("jiffies_to_msecs"), "auto-lldv jiffies latch relocs");
+                else
+                    Assert(!extSyms.Contains("jiffies_to_msecs"), "force-hdr10 omits jiffies_to_msecs");
+
+                // .data payload verification
+                var dataSec = rdr.FindSection(".data")!;
+                byte[] dataBytes = rdr.ReadSectionBytes(dataSec);
+                Assert(dataBytes.Length == DrmKoHollower.DataSizeBytes, "exact .data size");
+                Assert(BinaryPrimitives.ReadUInt32LittleEndian(dataBytes.AsSpan(DrmKoHollower.OffMode, 4)) == (uint)mode, "mode word");
+                Assert(BinaryPrimitives.ReadUInt32LittleEndian(dataBytes.AsSpan(DrmKoHollower.OffPortMask, 4)) == 0x0Du, "initial reversed mask");
+                Assert(BinaryPrimitives.ReadUInt32LittleEndian(dataBytes.AsSpan(DrmKoHollower.OffEarcPhysPort, 4)) == 1u, "initial S90C eARC phys port");
+                Assert(BinaryPrimitives.ReadUInt32LittleEndian(dataBytes.AsSpan(DrmKoHollower.OffLatchMs, 4)) == 1200u, "latch_ms");
+                Assert(dataBytes.AsSpan(DrmKoHollower.OffDrmPayload, 27).SequenceEqual(drm27), "27B DRM InfoFrame synced 1:1 with DisplayProfile");
+            }
+
+            // Refuses to build when only eARC port 3 is passed
+            bool threw = false;
+            try { DrmKoHollower.BuildDrmModule(plan, new DrmKoOptions(DrmHookMode.AutoLldv, drm27, new[] { 3 }, EarcPort: 3)); }
+            catch (InvalidOperationException) { threw = true; }
+            Assert(threw, "refuses to build module for eARC-only port list");
+        });
+
+        Test("Stage 2 Controller lifecycle: 0 kmod when off, 0 DATA_RELOAD on Stage 2 changes, fail-closed & clean rmmod", () =>
+        {
+            string stock = CreateTempStockTree();
+            string stage = Path.Combine(Path.GetTempPath(), "lldv-test-s2-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                var sys = new FakeLldvSysOps(stock, stage) { PmState = 1, SourceType = 13 };
+                var ctrl = new LldvController(sys);
+                var cfg = new LldvConfig { Enabled = true, Preset = "s90c-1000", TargetPorts = new[] { 1, 2, 4 }, DrmInfoFrameMode = "off" };
+
+                DateTime t0 = new DateTime(2026, 12, 16, 0, 0, 0, DateTimeKind.Utc);
+                ctrl.Update(cfg, t0);
+                var s1 = ctrl.Update(cfg, t0.AddSeconds(11));
+                Assert(s1.State == "active" && s1.Mounted, "Stage 1 active");
+                Assert(sys.DataReloadCount == 1, "1 DATA_RELOAD for Stage 1");
+                Assert(sys.Stage2DiscoverCount == 0 && sys.Stage2LoadCount == 0 && !s1.Stage2ModuleLoaded, "0 kmod & 0 discovery when drmInfoFrameMode == off");
+                Assert(s1.Stage2State == "off" && s1.Stage2Reason == "zero-kmod", "Stage2State off/zero-kmod");
+
+                // Enable Stage 2 auto-lldv -> loads vldv_drm.ko with ZERO extra DATA_RELOADs!
+                cfg.DrmInfoFrameMode = "auto-lldv";
+                var s2 = ctrl.Update(cfg, t0.AddSeconds(13));
+                Assert(s2.Stage2State == "active" && s2.Stage2Reason == "auto-lldv" && s2.Stage2ModuleLoaded, "auto-lldv active");
+                Assert(sys.Stage2DiscoverCount == 1 && sys.Stage2LoadCount == 1 && sys.Stage2UnloadCount == 0, "1 discovery + 1 finit_module");
+                Assert(sys.DataReloadCount == 1, "0 extra DATA_RELOAD when enabling Stage 2!");
+
+                // Steady state 20 ticks -> 0 extra loads, 0 extra DATA_RELOADs
+                for (int i = 0; i < 20; i++) ctrl.Update(cfg, t0.AddSeconds(15 + i * 2));
+                Assert(sys.Stage2LoadCount == 1 && sys.DataReloadCount == 1, "steady state idempotent");
+
+                // Change MaxCLL + switch to force-hdr10 -> clean rmmod + reload in RAM, STILL 0 extra DATA_RELOADs!
+                cfg.MaxCll = 1500;
+                cfg.DrmInfoFrameMode = "force-hdr10";
+                var s3 = ctrl.Update(cfg, t0.AddSeconds(60));
+                Assert(s3.Stage2State == "active" && s3.Stage2Reason == "force-hdr10" && s3.Stage2ModuleLoaded, "force-hdr10 active");
+                Assert(sys.Stage2UnloadCount == 1 && sys.Stage2LoadCount == 2, "clean rmmod before reload");
+                Assert(sys.DataReloadCount == 1, "0 extra DATA_RELOAD on MaxCLL / mode change!");
+
+                // Switch Stage 2 back to off -> clean rmmod, STILL 0 extra DATA_RELOADs!
+                cfg.DrmInfoFrameMode = "off";
+                var s4 = ctrl.Update(cfg, t0.AddSeconds(65));
+                Assert(s4.Stage2State == "off" && !s4.Stage2ModuleLoaded, "cleanly unloaded when switched off");
+                Assert(sys.Stage2UnloadCount == 2 && sys.DataReloadCount == 1, "unloaded without touching MICOM SPI");
+
+                // Re-enable auto-lldv then disable entire plugin in standby -> clean rmmod + umount, 0 DATA_RELOAD!
+                cfg.DrmInfoFrameMode = "auto-lldv";
+                ctrl.Update(cfg, t0.AddSeconds(70));
+                Assert(sys.Stage2Loaded, "reloaded");
+                sys.PmState = 0; // standby
+                cfg.Enabled = false;
+                var sOff = ctrl.Update(cfg, t0.AddSeconds(75));
+                Assert(sOff.State == "disabled" && !sys.Mounted && !sys.Stage2Loaded, "unmounted & rmmod in standby");
+                Assert(sys.DataReloadCount == 1, "0 DATA_RELOAD during standby disable");
+
+                // Fail-closed test: One Connect plan blocks Stage 2 with 0 finit_module calls while Stage 1 works
+                var sysOc = new FakeLldvSysOps(stock, stage)
+                {
+                    PmState = 1,
+                    SourceType = 13,
+                    InjectedStage2Plan = new SdpHdmiDiscoveryPlan { Ok = false, FailClosedReason = "one-connect-unsupported" }
+                };
+                var ctrlOc = new LldvController(sysOc);
+                var cfgOc = new LldvConfig { Enabled = true, TargetPorts = new[] { 1 }, DrmInfoFrameMode = "auto-lldv" };
+                ctrlOc.Update(cfgOc, t0);
+                var sOc = ctrlOc.Update(cfgOc, t0.AddSeconds(11));
+                Assert(sOc.State == "active" && sOc.Mounted, "Stage 1 still works when Stage 2 blocked");
+                Assert(sOc.Stage2State == "preflight-blocked" && sOc.Stage2Reason == "one-connect-unsupported", "Stage 2 fail-closed");
+                Assert(sysOc.Stage2LoadCount == 0 && !sOc.Stage2ModuleLoaded, "ZERO finit_module calls when discovery fails");
+
+                // Runtime -ENODEV guard test: does not spam finit_module on repeated ticks
+                var sysRt = new FakeLldvSysOps(stock, stage) { PmState = 1, SourceType = 13, InjectedLoadErrno = 19 };
+                var ctrlRt = new LldvController(sysRt);
+                ctrlRt.Update(cfgOc, t0);
+                var sRt1 = ctrlRt.Update(cfgOc, t0.AddSeconds(11));
+                var sRt2 = ctrlRt.Update(cfgOc, t0.AddSeconds(13));
+                Assert(sRt1.Stage2State == "preflight-blocked" && sRt1.Stage2Reason == "runtime-enodev-ocl-or-hrx", "runtime -ENODEV mapped cleanly");
+                Assert(sysRt.Stage2LoadCount == 1 && sRt2.Stage2State == "preflight-blocked", "no finit_module spam on repeated ticks");
+
+                // Runtime -ERANGE (34) maps cleanly to preflight-blocked
+                var sysRange = new FakeLldvSysOps(stock, stage) { PmState = 1, SourceType = 13, InjectedLoadErrno = 34 };
+                var ctrlRange = new LldvController(sysRange);
+                ctrlRange.Update(cfgOc, t0);
+                var sRange = ctrlRange.Update(cfgOc, t0.AddSeconds(11));
+                Assert(sRange.Stage2State == "preflight-blocked" && sRange.Stage2Reason == "runtime-erange-bl-distance", "runtime -ERANGE mapped cleanly");
+
+                // Clearing targetPorts (or eARC-only [3]) while Stage 2 is loaded MUST unload vldv_drm immediately
+                var sysNoPorts = new FakeLldvSysOps(stock, stage) { PmState = 1, SourceType = 13 };
+                var ctrlNoPorts = new LldvController(sysNoPorts);
+                var cfgNoPorts = new LldvConfig { Enabled = true, TargetPorts = new[] { 1 }, DrmInfoFrameMode = "auto-lldv" };
+                ctrlNoPorts.Update(cfgNoPorts, t0);
+                var sNp1 = ctrlNoPorts.Update(cfgNoPorts, t0.AddSeconds(11));
+                Assert(sNp1.Stage2ModuleLoaded && sNp1.Stage2State == "active", "Stage 2 active before port removal");
+                cfgNoPorts.TargetPorts = new[] { 3 }; // eARC-only -> normalizes to empty
+                var sNp2 = ctrlNoPorts.Update(cfgNoPorts, t0.AddSeconds(15));
+                Assert(!sNp2.Stage2ModuleLoaded && sNp2.Stage2State == "preflight-blocked" && sNp2.Stage2Reason == "no-target-ports",
+                    "vldv_drm unloaded when targetPorts becomes empty");
+
+                // Failed rmmod must report error (not silently claim off/zero-kmod) and recover after transient EBUSY
+                cfgNoPorts.TargetPorts = new[] { 1 };
+                ctrlNoPorts.Update(cfgNoPorts, t0.AddSeconds(20));
+                Assert(sysNoPorts.Stage2Loaded, "Stage 2 reloaded");
+                sysNoPorts.InjectedUnloadErrno = 16; // EBUSY
+                cfgNoPorts.DrmInfoFrameMode = "off";
+                var sBusy = ctrlNoPorts.Update(cfgNoPorts, t0.AddSeconds(22));
+                Assert(sBusy.Stage2ModuleLoaded && sBusy.Stage2State == "error" && sBusy.Stage2Reason == "rmmod-failed(errno=16)",
+                    "failed rmmod reports error instead of false off");
+                sysNoPorts.InjectedUnloadErrno = 0;
+                var sRec = ctrlNoPorts.Update(cfgNoPorts, t0.AddSeconds(24));
+                Assert(!sRec.Stage2ModuleLoaded && sRec.Stage2State == "off" && sRec.Stage2Reason == "zero-kmod",
+                    "recovers cleanly after transient EBUSY");
+            }
+            finally
+            {
+                try { Directory.Delete(stock, true); } catch { }
+                try { if (Directory.Exists(stage)) Directory.Delete(stage, true); } catch { }
+            }
         });
 
         Console.WriteLine($"C# TESTS DONE: passed={_passed} failed={_failed}");

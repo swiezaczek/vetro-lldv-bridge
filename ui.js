@@ -51,6 +51,7 @@ function renderPage(version) {
         '    <div class="row"><span class="lbl">Active HDMI Input</span><span id="stPort">-</span></div>\n' +
         '    <div class="row"><span class="lbl">MICOM SPI Reload Count</span><span id="stReloads" class="chip">0</span></div>\n' +
         '    <div class="row"><span class="lbl">Last HPD Pulse</span><span id="stHpd" class="mono">-</span></div>\n' +
+        '    <div class="row"><span class="lbl">Stage 2 DRM Hook (vldv_drm)</span><span id="stStage2" class="chip">off</span></div>\n' +
         '    <div class="row"><span class="lbl">Block 2 DV v2 VSVDB (12 B)</span><span id="stVsvdb" class="mono">-</span></div>\n' +
         '    <div class="row"><span class="lbl">Synced DRM InfoFrame (27 B)</span><span id="stDrm" class="mono">-</span></div>\n' +
         '    <div class="actions">\n' +
@@ -76,8 +77,9 @@ function renderPage(version) {
         '    <div class="row"><div><div class="lbl">Promote HDMI 2.0 Extension Flag (0x7E=0x03)</div><div class="hint">Default Off (2.1FS / Input Signal Plus only). Enable only if a port must stay in 2.0 mode.</div></div><input type="checkbox" id="cfgPromote20"></div>\n' +
         '    <div class="row"><div><div class="lbl">Auto-HPD Pulse on Active Source (1500 ms)</div><div class="hint">One-shot zero-kmod 0x00A009C7 pulse on active HDMI 1/2/4 after EDID change (never HDMI 3 eARC)</div></div><input type="checkbox" id="cfgAutoHpd"></div>\n' +
         '    <div class="row"><div><div class="lbl">Manual Zero-Kmod HPD Pulse</div><div class="hint">Forces source to re-read EDID without unplugging cable</div></div><div class="actions"><button id="btnHpd1">HPD HDMI 1</button><button id="btnHpd2">HPD HDMI 2</button><button id="btnHpd3" disabled title="eARC HPD blocked">HDMI 3 eARC</button><button id="btnHpd4">HPD HDMI 4</button></div></div>\n' +
-        '    <div class="row"><div><div class="lbl">Stage 2 — HDR10 DRM InfoFrame <span class="chip warn">Next Phase</span></div><div class="hint">Syncs MaxMDL/MaxCLL profile; Stage 2 kernel hook activates in Phase E after live LLDV VSIF probe</div></div><select id="cfgDrmMode"><option value="off">Off (Stage 1 Zero-Kmod)</option><option value="auto-lldv">Auto LLDV (Stage 2 preview)</option><option value="force-hdr10">Force Custom HDR10 (Stage 2 preview)</option></select></div>\n' +
-        '    <div class="actions"><button id="btnSave" class="primary">Apply Settings</button></div>\n' +
+        '    <div class="row"><div><div class="lbl">Stage 2 — HDR10 DRM InfoFrame <span class="chip warn">Opt-In Kmod</span></div><div class="hint">Default Off (Stage 1 stays 100% zero-kmod). Opt-in RAM-only vldv_drm.ko hooks INFO_FRAME_DRM with clean rmmod &amp; 0 DATA_RELOADs.</div></div><select id="cfgDrmMode"><option value="off">Off (Stage 1 Zero-Kmod)</option><option value="auto-lldv">Auto LLDV (DV VSIF Latch)</option><option value="force-hdr10">Force Custom HDR10 (Override)</option></select></div>\n' +
+        '    <div class="row"><div><div class="lbl">DRM MaxCLL / MaxFALL (nits) &amp; Latch (ms)</div><div class="hint">Synced with HDR10 DRM InfoFrame; changing these reloads vldv_drm in RAM with 0 MICOM SPI DATA_RELOADs</div></div><div><input type="number" id="cfgMaxCll" min="0" max="10000" step="50"> <input type="number" id="cfgMaxFall" min="0" max="10000" step="50"> <input type="number" id="cfgLatchMs" min="200" max="5000" step="100"></div></div>\n' +
+        '    <div class="actions"><button id="btnSave" class="primary">Apply Settings</button><button id="btnPreflight">Stage 2 Preflight (Read-Only)</button></div>\n' +
         '  </div>\n' +
         '</div>\n' +
         '<div class="card">\n' +
@@ -119,6 +121,10 @@ function renderPage(version) {
         '    $("stReloads").className = "chip " + (st.reloadSpiWarning ? "warn" : "ok");\n' +
         '    $("warnSpi").className = "banner" + (st.reloadSpiWarning ? " show" : "");\n' +
         '    $("stHpd").textContent = st.lastHpdStatus || "none";\n' +
+        '    var s2Chip = $("stStage2");\n' +
+        '    var s2State = st.stage2State || "off";\n' +
+        '    s2Chip.textContent = s2State + (st.stage2Reason ? " · " + st.stage2Reason : "") + (st.stage2ModuleLoaded ? " [loaded]" : "");\n' +
+        '    s2Chip.className = "chip " + (s2State === "active" ? "ok" : (s2State === "error" || s2State === "preflight-blocked" ? "err" : (s2State === "off" ? "" : "warn")));\n' +
         '    $("stVsvdb").textContent = st.vsvdbHex || "-";\n' +
         '    $("stDrm").textContent = st.drmInfoFrameHex || "-";\n' +
         '    var cfg = st.config || {};\n' +
@@ -136,6 +142,9 @@ function renderPage(version) {
         '    $("cfgPromote20").checked = Boolean(cfg.promote20ExtFlag);\n' +
         '    $("cfgAutoHpd").checked = cfg.autoHpd !== false;\n' +
         '    $("cfgDrmMode").value = cfg.drmInfoFrameMode || "off";\n' +
+        '    $("cfgMaxCll").value = cfg.maxCll != null ? cfg.maxCll : 1000;\n' +
+        '    $("cfgMaxFall").value = cfg.maxFall != null ? cfg.maxFall : 400;\n' +
+        '    $("cfgLatchMs").value = cfg.drmLatchMs != null ? cfg.drmLatchMs : 1000;\n' +
         '  }\n' +
         '  function loadStatus(){ return api("GET", "status").then(renderStatus, function(e){ setMsg("Status error: " + e.message); }); }\n' +
         '  function readForm(){\n' +
@@ -153,13 +162,16 @@ function renderPage(version) {
         '      targetPorts: ports,\n' +
         '      promote20ExtFlag: $("cfgPromote20").checked,\n' +
         '      autoHpd: $("cfgAutoHpd").checked,\n' +
-        '      drmInfoFrameMode: $("cfgDrmMode").value\n' +
+        '      drmInfoFrameMode: $("cfgDrmMode").value,\n' +
+        '      maxCll: Number($("cfgMaxCll").value || 1000),\n' +
+        '      maxFall: Number($("cfgMaxFall").value || 400),\n' +
+        '      drmLatchMs: Number($("cfgLatchMs").value || 1000)\n' +
         '    };\n' +
         '  }\n' +
-        '  $("btnP1000").addEventListener("click", function(){ setActivePresetBtn("s90c-1000"); $("cfgMaxNits").value = 1000; });\n' +
-        '  $("btnP1100").addEventListener("click", function(){ setActivePresetBtn("s90c-1100"); $("cfgMaxNits").value = 1100; });\n' +
-        '  $("btnP1300").addEventListener("click", function(){ setActivePresetBtn("s90c-1300"); $("cfgMaxNits").value = 1300; });\n' +
-        '  $("btnP1500").addEventListener("click", function(){ setActivePresetBtn("s90c-1500"); $("cfgMaxNits").value = 1500; });\n' +
+        '  $("btnP1000").addEventListener("click", function(){ setActivePresetBtn("s90c-1000"); $("cfgMaxNits").value = 1000; $("cfgMaxCll").value = 1000; });\n' +
+        '  $("btnP1100").addEventListener("click", function(){ setActivePresetBtn("s90c-1100"); $("cfgMaxNits").value = 1100; $("cfgMaxCll").value = 1100; });\n' +
+        '  $("btnP1300").addEventListener("click", function(){ setActivePresetBtn("s90c-1300"); $("cfgMaxNits").value = 1300; $("cfgMaxCll").value = 1300; });\n' +
+        '  $("btnP1500").addEventListener("click", function(){ setActivePresetBtn("s90c-1500"); $("cfgMaxNits").value = 1500; $("cfgMaxCll").value = 1500; });\n' +
         '  $("btnPCustom").addEventListener("click", function(){ setActivePresetBtn("custom"); });\n' +
         '  $("btnSave").addEventListener("click", function(){\n' +
         '    setMsg("Applying...");\n' +
@@ -178,6 +190,13 @@ function renderPage(version) {
         '      $("warnMode20").className = "banner" + (has20 ? " show" : "");\n' +
         '      setMsg("Verify complete.");\n' +
         '    }, function(e){ setMsg("Verify failed: " + e.message); });\n' +
+        '  });\n' +
+        '  $("btnPreflight").addEventListener("click", function(){\n' +
+        '    setMsg("Running Stage 2 read-only ELF preflight...");\n' +
+        '    api("POST", "stage2/preflight", {}).then(function(r){\n' +
+        '      $("diagOut").textContent = JSON.stringify(r, null, 2);\n' +
+        '      setMsg("Preflight: " + (r.ok ? "ready (" + (r.firmwareKey || "ok") + ")" : (r.reason || r.error || "blocked")));\n' +
+        '    }, function(e){ setMsg("Preflight failed: " + e.message); });\n' +
         '  });\n' +
         '  $("btnDiag").addEventListener("click", function(){\n' +
         '    setMsg("Collecting diagnostics...");\n' +

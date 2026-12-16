@@ -23,6 +23,9 @@ function formatReport(info) {
         'vsvdbHex: ' + String(info.vsvdbHex || ''),
         'drmInfoFrameHex: ' + String(info.drmInfoFrameHex || ''),
         'reloadCount: ' + String(info.reloadCount != null ? info.reloadCount : 0),
+        'stage2State: ' + String(info.stage2State || 'off') + (info.stage2Reason ? ' (' + String(info.stage2Reason) + ')' : ''),
+        'stage2ModuleLoaded: ' + String(Boolean(info.stage2ModuleLoaded)),
+        'stage2FirmwareKey: ' + String(info.stage2FirmwareKey || ''),
         '',
         String(info.probeOutput || '')
     ];

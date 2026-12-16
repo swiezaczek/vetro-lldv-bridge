@@ -34,6 +34,8 @@ internal static class Program
             return RunRestoreOnly();
         if (cmd == "--verify")
             return RunVerify(args);
+        if (cmd == "--stage2-preflight")
+            return RunStage2Preflight(args);
         if (cmd == "--hpd")
             return RunManualHpd(args);
         if (cmd == "--watch")
@@ -127,6 +129,59 @@ internal static class Program
             ports = reports
         }, JsonOpts));
         return 0;
+    }
+
+    private static int RunStage2Preflight(string[] args)
+    {
+        var sys = new LinuxLldvSysOps();
+        string? cmacPath = GetArgValue(args, "--cmac");
+        string? sdpPath = GetArgValue(args, "--sdp");
+
+        if (string.IsNullOrEmpty(cmacPath) || string.IsNullOrEmpty(sdpPath))
+        {
+            if (!sys.TryResolveKernelModulePaths(out string autoCmac, out string autoSdp))
+            {
+                Console.WriteLine(JsonSerializer.Serialize(new
+                {
+                    ok = false,
+                    reason = "kernel-modules-missing",
+                    stage2ModuleLoaded = sys.IsKernelModuleLoaded(LldvController.Stage2ModuleName)
+                }, JsonOpts));
+                return 1;
+            }
+            if (string.IsNullOrEmpty(cmacPath)) cmacPath = autoCmac;
+            if (string.IsNullOrEmpty(sdpPath)) sdpPath = autoSdp;
+        }
+
+        var plan = SdpHdmiDiscovery.DiscoverFromFiles(cmacPath, sdpPath, computeSha256: true);
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            ok = plan.Ok,
+            reason = plan.Ok ? "ready" : plan.FailClosedReason,
+            firmwareKey = plan.FirmwareKey,
+            vermagic = plan.Vermagic,
+            socTopology = plan.SocTopology,
+            stage2ModuleLoaded = sys.IsKernelModuleLoaded(LldvController.Stage2ModuleName),
+            offsets = plan.Ok ? new
+            {
+                drmHookOff = $"0x{plan.DrmHookOff:x}",
+                drmCopyPreambleOff = $"0x{plan.DrmCopyPreambleOff:x}",
+                armCopyToUserCallOff = $"0x{plan.ArmCopyToUserCallOff:x}",
+                hrxCoreFieldOff = $"0x{plan.HrxCoreFieldOff:x}",
+                noDrmInfoOff = $"0x{plan.NoDrmInfoOff:x}",
+                isStateNormalOff = $"0x{plan.IsStateNormalOff:x}",
+                drmDataOff = $"0x{plan.DrmDataOff:x}",
+                hdmiRegsOff = $"0x{plan.HdmiRegsOff:x}",
+                portRegShift = plan.PortRegShift,
+                vsifPb0RegOff = $"0x{plan.VsifPb0RegOff:x}",
+                vsifPb1RegOff = $"0x{plan.VsifPb1RegOff:x}",
+                hasIsOclGuard = plan.HasIsOclGuard,
+                hrxIsOclOffset = $"0x{plan.HrxIsOclOffset:x}",
+                hasEarcPortGuard = plan.HasEarcPortGuard,
+                hrxEarcPortTotalOff = $"0x{plan.HrxEarcPortTotalOff:x}"
+            } : null
+        }, JsonOpts));
+        return plan.Ok ? 0 : 1;
     }
 
     private static int RunManualHpd(string[] args)

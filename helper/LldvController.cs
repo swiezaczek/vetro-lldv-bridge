@@ -19,7 +19,16 @@ public sealed class LldvConfig
     public bool Promote20ExtFlag { get; set; } = false; // User choice: default false (2.1FS / Input Signal Plus only)
     public bool AutoHpd { get; set; } = true;           // User choice: default true (1x 1500ms on active non-eARC port)
     public int HpdDelayMs { get; set; } = 1500;
-    public string DrmInfoFrameMode { get; set; } = "off"; // Stage 2 placeholder: "off" | "auto-lldv" | "force-hdr10"
+    public string DrmInfoFrameMode { get; set; } = "off"; // Stage 2 opt-in: "off" | "auto-lldv" | "force-hdr10"
+    public int DrmLatchMs { get; set; } = 1000;           // Stage 2 auto-lldv DV VSIF jiffies latch (200..5000 ms)
+
+    public DrmHookMode ParsedDrmMode() =>
+        (DrmInfoFrameMode ?? "off").Trim().ToLowerInvariant() switch
+        {
+            "auto-lldv" => DrmHookMode.AutoLldv,
+            "force-hdr10" => DrmHookMode.ForceHdr10,
+            _ => DrmHookMode.Off
+        };
 
     public DisplayProfile ToDisplayProfile() =>
         DisplayProfile.FromPreset(Preset, CustomMaxNits, CustomMinNits, ColorSpace, InterfaceMode, MaxCll, MaxFall);
@@ -71,6 +80,9 @@ public sealed record LldvStatusSnapshot(
     string LastHpdStatus,
     string DrmInfoFrameMode,
     bool Stage2ModuleLoaded,
+    string Stage2State,          // "off" | "standby-wait" | "active" | "preflight-blocked" | "error"
+    string Stage2Reason,
+    string Stage2FirmwareKey,
     string ConfigFingerprint);
 
 /// <summary>
@@ -100,6 +112,11 @@ internal sealed class LldvController
     private DateTime? _awakeSinceUtc;
     private readonly HashSet<int> _hpdRefreshedPorts = new();
     private string _lastHpdStatus = "none";
+    private SdpHdmiDiscoveryPlan? _stage2Plan;
+    private string _stage2AppliedKey = "";
+    private string _stage2FailedKey = "";
+    private string _stage2State = "off";
+    private string _stage2Reason = "zero-kmod";
     private LldvStatusSnapshot _snapshot;
 
     public LldvController(ILldvSysOps? sys = null)
@@ -140,10 +157,22 @@ internal sealed class LldvController
 
         if (!cfg.Enabled)
         {
-            if (_mounted || _sys.IsFirmwareBindMounted() || !string.IsNullOrEmpty(_appliedTreeSha256))
+            if (_mounted || _sys.IsFirmwareBindMounted() || !string.IsNullOrEmpty(_appliedTreeSha256) || _sys.IsKernelModuleLoaded(Stage2ModuleName))
             {
                 RestoreAll(pmState, activePort);
             }
+            if (_sys.IsKernelModuleLoaded(Stage2ModuleName))
+            {
+                _stage2State = "error";
+                _stage2Reason = "rmmod-failed";
+            }
+            else
+            {
+                _stage2State = "off";
+                _stage2Reason = "zero-kmod";
+            }
+            _stage2AppliedKey = "";
+            _stage2FailedKey = "";
             _awakeSinceUtc = null;
             _snapshot = BuildDisabledSnapshot(cfg, pmState, activePort, vsvdbHex, drmHex);
             return _snapshot;
@@ -154,6 +183,8 @@ internal sealed class LldvController
 
         if (ports.Length == 0)
         {
+            EnsureStage2Unloaded(cfg.ParsedDrmMode() == DrmHookMode.Off ? "off" : "preflight-blocked",
+                cfg.ParsedDrmMode() == DrmHookMode.Off ? "zero-kmod" : "no-target-ports");
             _snapshot = MakeSnapshot(cfg, prof, vsvdbHex, drmHex, ports, "preflight-blocked", "no-target-ports", activePort, pmState);
             return _snapshot;
         }
@@ -171,15 +202,26 @@ internal sealed class LldvController
 
         if (!string.IsNullOrEmpty(_preflightError))
         {
+            EnsureStage2Unloaded(cfg.ParsedDrmMode() == DrmHookMode.Off ? "off" : "preflight-blocked",
+                cfg.ParsedDrmMode() == DrmHookMode.Off ? "zero-kmod" : _preflightError);
             _snapshot = MakeSnapshot(cfg, prof, vsvdbHex, drmHex, ports, "preflight-blocked", _preflightError, activePort, pmState);
             return _snapshot;
         }
 
-        // Standby guard: NEVER touch sdp-hdmi/get, DATA_RELOAD, or HPD while pmState != 1!
+        // Standby guard: NEVER touch sdp-hdmi/get, DATA_RELOAD, HPD, or finit_module while pmState != 1!
         if (pmState != 1)
         {
             _awakeSinceUtc = null;
             string reason = pmState.HasValue ? $"standby(pm={pmState.Value})" : "pm-unknown";
+            if (cfg.ParsedDrmMode() == DrmHookMode.Off)
+            {
+                EnsureStage2Unloaded("off", "zero-kmod");
+            }
+            else if (!_sys.IsKernelModuleLoaded(Stage2ModuleName))
+            {
+                _stage2State = "standby-wait";
+                _stage2Reason = reason;
+            }
             _snapshot = MakeSnapshot(cfg, prof, vsvdbHex, drmHex, ports, "standby-wait", reason, activePort, pmState);
             return _snapshot;
         }
@@ -198,12 +240,21 @@ internal sealed class LldvController
         {
             if ((nowUtc - _awakeSinceUtc.Value).TotalSeconds < WakeSettleSeconds && _reloadCount == 0 && !isMountedNow)
             {
+                if (cfg.ParsedDrmMode() == DrmHookMode.Off)
+                    EnsureStage2Unloaded("off", "zero-kmod");
+                else if (!_sys.IsKernelModuleLoaded(Stage2ModuleName))
+                {
+                    _stage2State = "standby-wait";
+                    _stage2Reason = "wake-settle";
+                }
                 _snapshot = MakeSnapshot(cfg, prof, vsvdbHex, drmHex, ports, "standby-wait", "wake-settle", activePort, pmState);
                 return _snapshot;
             }
             if (_lastReloadUtc != DateTime.MinValue &&
                 (nowUtc - _lastReloadUtc).TotalSeconds < MinReloadDebounceSeconds)
             {
+                if (cfg.ParsedDrmMode() == DrmHookMode.Off)
+                    EnsureStage2Unloaded("off", "zero-kmod");
                 _snapshot = MakeSnapshot(cfg, prof, vsvdbHex, drmHex, ports, "active", "reload-debounced", activePort, pmState);
                 return _snapshot;
             }
@@ -214,6 +265,8 @@ internal sealed class LldvController
             string? applyErr = ApplyConfigUnderLock(cfg, prof, vsvdb, vsvdbHex, ports, edidConfigKey, isMountedNow, activePort, nowUtc);
             if (!string.IsNullOrEmpty(applyErr))
             {
+                if (cfg.ParsedDrmMode() == DrmHookMode.Off)
+                    EnsureStage2Unloaded("off", "zero-kmod");
                 _snapshot = MakeSnapshot(cfg, prof, vsvdbHex, drmHex, ports, "error", applyErr, activePort, pmState);
                 return _snapshot;
             }
@@ -230,12 +283,144 @@ internal sealed class LldvController
                 _hpdRefreshedPorts.Add(activePort.Value);
         }
 
+        // Stage 2 opt-in HDR10 DRM InfoFrame kernel hook (0 kmod when off; 0 DATA_RELOADs on Stage 2 changes!)
+        if (isStopping == null || !isStopping())
+        {
+            SyncStage2(cfg, drm27, drmHex, ports);
+        }
+
         string activeReason = activePort.HasValue && ports.Contains(activePort.Value)
             ? $"hdmi{activePort.Value}"
             : "armed";
 
         _snapshot = MakeSnapshot(cfg, prof, vsvdbHex, drmHex, ports, "active", activeReason, activePort, pmState);
         return _snapshot;
+    }
+
+    private void EnsureStage2Unloaded(string idleState, string idleReason)
+    {
+        if (_sys.IsKernelModuleLoaded(Stage2ModuleName))
+        {
+            if (!_sys.TryUnloadKernelModule(Stage2ModuleName, out int unloadErr) &&
+                _sys.IsKernelModuleLoaded(Stage2ModuleName))
+            {
+                _stage2State = "error";
+                _stage2Reason = $"rmmod-failed(errno={unloadErr})";
+                return;
+            }
+        }
+        _stage2State = idleState;
+        _stage2Reason = idleReason;
+        _stage2AppliedKey = "";
+        _stage2FailedKey = "";
+    }
+
+    private void SyncStage2(LldvConfig cfg, byte[] drm27, string drmHex, int[] ports)
+    {
+        var mode = cfg.ParsedDrmMode();
+        if (mode == DrmHookMode.Off)
+        {
+            EnsureStage2Unloaded("off", "zero-kmod");
+            return;
+        }
+
+        // One-time cached runtime ELF discovery (fail-closed on mismatch, One Connect, or unsupported SoC)
+        if (_stage2Plan == null)
+        {
+            if (!_sys.TryResolveKernelModulePaths(out string cmacPath, out string sdpPath))
+            {
+                _stage2Plan = new SdpHdmiDiscoveryPlan { Ok = false, FailClosedReason = "kernel-modules-missing" };
+            }
+            else
+            {
+                _stage2Plan = _sys.DiscoverStage2Kernel(cmacPath, sdpPath);
+            }
+        }
+
+        if (!_stage2Plan.Ok)
+        {
+            if (_sys.IsKernelModuleLoaded(Stage2ModuleName))
+                _sys.TryUnloadKernelModule(Stage2ModuleName, out _);
+            _stage2AppliedKey = "";
+            _stage2State = "preflight-blocked";
+            _stage2Reason = string.IsNullOrEmpty(_stage2Plan.FailClosedReason) ? "discovery-failed" : _stage2Plan.FailClosedReason;
+            return;
+        }
+
+        int latchMs = Math.Clamp(cfg.DrmLatchMs, 200, 5000);
+        string stage2Key = $"{(int)mode}|{drmHex}|{string.Join(",", ports)}|{cfg.EarcPort}|{latchMs}";
+        bool loadedNow = _sys.IsKernelModuleLoaded(Stage2ModuleName);
+
+        if (loadedNow && string.Equals(stage2Key, _stage2AppliedKey, StringComparison.Ordinal))
+        {
+            _stage2State = "active";
+            _stage2Reason = mode == DrmHookMode.ForceHdr10 ? "force-hdr10" : "auto-lldv";
+            return;
+        }
+
+        if (string.Equals(stage2Key, _stage2FailedKey, StringComparison.Ordinal))
+        {
+            return; // Avoid spamming finit_module on unchanged failed config
+        }
+
+        byte[] koBytes;
+        try
+        {
+            koBytes = DrmKoHollower.BuildDrmModule(_stage2Plan, new DrmKoOptions(mode, drm27, ports, cfg.EarcPort, latchMs));
+        }
+        catch (Exception ex)
+        {
+            _stage2State = "preflight-blocked";
+            _stage2Reason = "ko-build-failed:" + ex.Message;
+            _stage2FailedKey = stage2Key;
+            _stage2AppliedKey = "";
+            return;
+        }
+
+        if (loadedNow)
+        {
+            if (!_sys.TryUnloadKernelModule(Stage2ModuleName, out int unloadErr))
+            {
+                _stage2State = "error";
+                _stage2Reason = $"rmmod-failed(errno={unloadErr})";
+                // Allow retry on transient EAGAIN (11) / EBUSY (16); avoid infinite spam on permanent failures
+                if (unloadErr != 11 && unloadErr != 16)
+                    _stage2FailedKey = stage2Key;
+                return;
+            }
+        }
+
+        if (!_sys.TryLoadKernelModule(Stage2ModuleName, koBytes, out int loadErr))
+        {
+            _stage2AppliedKey = "";
+            _stage2FailedKey = stage2Key;
+            if (loadErr == 19) // -ENODEV: runtime One Connect / null hrx guard
+            {
+                _stage2State = "preflight-blocked";
+                _stage2Reason = "runtime-enodev-ocl-or-hrx";
+            }
+            else if (loadErr == 22) // -EINVAL: runtime instruction guard mismatch
+            {
+                _stage2State = "preflight-blocked";
+                _stage2Reason = "runtime-einval-insn-guard";
+            }
+            else if (loadErr == 34) // -ERANGE: ARM 24-bit BL distance > +/-32 MB
+            {
+                _stage2State = "preflight-blocked";
+                _stage2Reason = "runtime-erange-bl-distance";
+            }
+            else
+            {
+                _stage2State = "error";
+                _stage2Reason = $"finit-module-failed(errno={loadErr})";
+            }
+            return;
+        }
+
+        _stage2AppliedKey = stage2Key;
+        _stage2FailedKey = "";
+        _stage2State = "active";
+        _stage2Reason = mode == DrmHookMode.ForceHdr10 ? "force-hdr10" : "auto-lldv";
     }
 
     private static string BuildEdidConfigKey(int[] ports, string vsvdbHex, bool promote20ExtFlag)
@@ -440,6 +625,10 @@ internal sealed class LldvController
         {
             if (!_sys.TryUnloadKernelModule(Stage2ModuleName, out _)) ok = false;
         }
+        _stage2AppliedKey = "";
+        _stage2FailedKey = "";
+        _stage2State = "off";
+        _stage2Reason = "zero-kmod";
 
         bool wasMounted = _mounted || _sys.IsFirmwareBindMounted() || !string.IsNullOrEmpty(_appliedTreeSha256);
         if (!wasMounted)
@@ -557,6 +746,9 @@ internal sealed class LldvController
             LastHpdStatus: _lastHpdStatus,
             DrmInfoFrameMode: cfg.DrmInfoFrameMode,
             Stage2ModuleLoaded: _sys.IsKernelModuleLoaded(Stage2ModuleName),
+            Stage2State: _stage2State,
+            Stage2Reason: _stage2Reason,
+            Stage2FirmwareKey: _stage2Plan?.FirmwareKey ?? "",
             ConfigFingerprint: cfg.EdidFingerprint());
     }
 }

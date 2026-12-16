@@ -129,13 +129,16 @@ chain = chain.then(function () {
         assert.deepStrictEqual(d.targetPorts, [1, 2, 4]);
         assert.strictEqual(d.earcPort, 3);
         assert.strictEqual(d.drmInfoFrameMode, 'off');
+        assert.strictEqual(d.drmLatchMs, 1000);
 
         // Attempting to add HDMI 3 into targetPorts is stripped
-        var stripped = configLib.normalize({ targetPorts: [1, 2, 3, 4, 99], customMaxNits: 99999, customMinNits: -5, hpdDelayMs: 50 });
+        var stripped = configLib.normalize({ targetPorts: [1, 2, 3, 4, 99], customMaxNits: 99999, customMinNits: -5, hpdDelayMs: 50, drmLatchMs: 99999, drmInfoFrameMode: 'invalid' });
         assert.deepStrictEqual(stripped.targetPorts, [1, 2, 4]);
         assert.strictEqual(stripped.customMaxNits, 4000);
         assert.strictEqual(stripped.customMinNits, 0);
         assert.strictEqual(stripped.hpdDelayMs, 500);
+        assert.strictEqual(stripped.drmLatchMs, 5000);
+        assert.strictEqual(stripped.drmInfoFrameMode, 'off');
         assert.strictEqual(configLib.isEarcPort(3, stripped), true);
         assert.strictEqual(configLib.isEarcPort(1, stripped), false);
     });
@@ -163,6 +166,12 @@ chain = chain.then(function () {
         assert.ok(html.indexOf('id="btnHpd3" disabled') > 0, 'HDMI 3 HPD button disabled');
         assert.ok(html.indexOf('warnMode20') > 0, 'includes HDMI 2.0 warning banner');
         assert.ok(html.indexOf('warnSpi') > 0, 'includes MICOM SPI wear warning banner');
+        assert.ok(html.indexOf('id="stStage2"') > 0, 'includes Stage 2 status chip');
+        assert.ok(html.indexOf('id="btnPreflight"') > 0, 'includes Stage 2 read-only preflight button');
+        assert.ok(html.indexOf('id="cfgMaxCll"') > 0 && html.indexOf('id="cfgLatchMs"') > 0, 'includes Stage 2 MaxCLL & Latch controls');
+        assert.ok(html.indexOf('$("cfgMaxCll").value = 1500') > 0, 'preset buttons sync cfgMaxCll with selected luminance');
+        var diagText = diagnostics.formatReport({ version: '0.1.0-beta.1', state: 'active', preset: 's90c-1300', stage2State: 'active', stage2Reason: 'auto-lldv', stage2ModuleLoaded: true, stage2FirmwareKey: '13432690:abc' });
+        assert.ok(diagText.indexOf('stage2State: active (auto-lldv)') >= 0 && diagText.indexOf('stage2ModuleLoaded: true') >= 0, 'diagnostics includes Stage 2 state');
     });
 });
 
@@ -197,6 +206,9 @@ chain = chain.then(function () {
                 if (cmd.indexOf('--hpd 1') >= 0) {
                     return Promise.resolve({ exit_code: 0, stdout: '{"ok":true,"status":"Ok","port":1,"errno":22,"detail":"hpd-pulsed"}\n' });
                 }
+                if (cmd.indexOf('--stage2-preflight') >= 0) {
+                    return Promise.resolve({ exit_code: 0, stdout: '{"ok":true,"reason":"ready","firmwareKey":"13432690:9201f6110c34"}\n' });
+                }
                 return Promise.resolve({ exit_code: 0, stdout: 'OK\n' });
             }
         });
@@ -225,6 +237,13 @@ chain = chain.then(function () {
             assert.strictEqual(card.choosable, true);
             var activeRow = card.rows.filter(function (x) { return x.ticked; })[0];
             assert.strictEqual(activeRow.id, 'preset.s90c1300');
+
+            return invokeRoute(plugin, 'POST', 'stage2/preflight', {});
+        }).then(function (rPre) {
+            assert.strictEqual(rPre.statusCode, 200);
+            var pre = JSON.parse(rPre.body);
+            assert.strictEqual(pre.ok, true);
+            assert.strictEqual(pre.reason, 'ready');
 
             // Restore disables & stops unit cleanly
             return invokeRoute(plugin, 'POST', 'restore', {});

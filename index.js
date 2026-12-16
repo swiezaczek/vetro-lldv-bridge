@@ -215,6 +215,9 @@ module.exports = function (ctx) {
             reloadSpiWarning: Boolean(h.reloadSpiWarning),
             lastHpdStatus: h.lastHpdStatus || 'none',
             stage2ModuleLoaded: Boolean(h.stage2ModuleLoaded),
+            stage2State: h.stage2State || (cfg.drmInfoFrameMode === 'off' ? 'off' : 'inactive'),
+            stage2Reason: h.stage2Reason || (cfg.drmInfoFrameMode === 'off' ? 'zero-kmod' : ''),
+            stage2FirmwareKey: h.stage2FirmwareKey || '',
             config: cfg,
             logs: logs.slice(-20),
             lastError: lastError
@@ -310,6 +313,16 @@ module.exports = function (ctx) {
             });
             return true;
         }
+        if (method === 'POST' && cleanSub === 'stage2/preflight') {
+            serial(function () {
+                return helper.stage2Preflight();
+            }).then(function (r) {
+                sendJson(res, 200, r);
+            }, function (err) {
+                sendJson(res, 500, { error: String(err && err.message || err) });
+            });
+            return true;
+        }
         if (method === 'POST' && cleanSub === 'encode-vsvdb') {
             readJsonBody(req, MAX_BODY).then(function (body) {
                 return serial(function () {
@@ -351,6 +364,10 @@ module.exports = function (ctx) {
                         vsvdbHex: st.vsvdbHex,
                         drmInfoFrameHex: st.drmInfoFrameHex,
                         reloadCount: st.reloadCount,
+                        stage2State: st.stage2State,
+                        stage2Reason: st.stage2Reason,
+                        stage2ModuleLoaded: st.stage2ModuleLoaded,
+                        stage2FirmwareKey: st.stage2FirmwareKey,
                         probeOutput: String(r && r.stdout || '')
                     });
                     lastDiagnosticReport = report;

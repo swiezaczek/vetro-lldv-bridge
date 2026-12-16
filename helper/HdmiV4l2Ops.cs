@@ -66,7 +66,10 @@ internal interface ILldvSysOps
     void WritePersistedState(PersistedEdidState state);
     void DeletePersistedStateAndStaging();
     bool IsKernelModuleLoaded(string modName);
+    bool TryLoadKernelModule(string modName, byte[] koBytes, out int errno);
     bool TryUnloadKernelModule(string modName, out int errno);
+    bool TryResolveKernelModulePaths(out string cmacPath, out string sdpHdmiPath);
+    SdpHdmiDiscoveryPlan DiscoverStage2Kernel(string cmacPath, string sdpHdmiPath);
 }
 
 internal sealed unsafe class LinuxLldvSysOps : ILldvSysOps
@@ -88,11 +91,14 @@ internal sealed unsafe class LinuxLldvSysOps : ILldvSysOps
     private const uint V4L2_CID_DV_S_EDID_DATA_RELOAD = 0x00A009CFu;
     private const uint V4L2_CID_DV_S_HPD_TOGGLE_WITH_TIME = 0x00A009C7u;
 
+    private const int O_RDONLY = 0;
     private const int O_RDWR = 2;
     private const int O_NONBLOCK = 0x800;
     private const int O_CLOEXEC = 0x80000;
     private const int ERRNO_EINVAL = 22;
+    private const int ERRNO_ENOSYS = 38;
     private const int SYS_delete_module = 129;
+    private const int SYS_finit_module = 379;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct V4l2Control
@@ -156,6 +162,9 @@ internal sealed unsafe class LinuxLldvSysOps : ILldvSysOps
 
     [DllImport("libc", EntryPoint = "syscall", SetLastError = true)]
     private static extern int NativeSyscallDeleteModule(int number, [MarshalAs(UnmanagedType.LPUTF8Str)] string name, int flags);
+
+    [DllImport("libc", EntryPoint = "syscall", SetLastError = true)]
+    private static extern int NativeSyscallFinitModule(int number, int fd, [MarshalAs(UnmanagedType.LPUTF8Str)] string paramValues, int flags);
 
     public string? FindHdmiSwitchVideoDevice()
     {
@@ -561,18 +570,108 @@ internal sealed unsafe class LinuxLldvSysOps : ILldvSysOps
         try { return Directory.Exists("/sys/module/" + modName); } catch { return false; }
     }
 
+    public bool TryLoadKernelModule(string modName, byte[] koBytes, out int errno)
+    {
+        errno = 0;
+        if (!Compat.IsLinux() || string.IsNullOrEmpty(modName) || koBytes == null || koBytes.Length < 52)
+        {
+            errno = ERRNO_ENOSYS;
+            return false;
+        }
+        string koPath = Path.Combine(WorkDir, $"{modName}-{Compat.ProcessId}.ko");
+        try
+        {
+            Directory.CreateDirectory(WorkDir);
+            File.WriteAllBytes(koPath, koBytes);
+            int fd = NativeOpen(koPath, O_RDONLY | O_CLOEXEC);
+            if (fd < 0)
+            {
+                errno = Marshal.GetLastWin32Error();
+                return false;
+            }
+            int rc;
+            try
+            {
+                rc = NativeSyscallFinitModule(SYS_finit_module, fd, "", 0);
+                if (rc != 0) errno = Marshal.GetLastWin32Error();
+            }
+            finally
+            {
+                NativeClose(fd);
+            }
+            if (rc != 0 && errno == ERRNO_ENOSYS && File.Exists("/sbin/insmod"))
+            {
+                var sh = RunProcess("/sbin/insmod", new[] { koPath }, 5000);
+                if (sh.Ok) { errno = 0; return true; }
+                errno = 1;
+                return false;
+            }
+            return rc == 0;
+        }
+        catch
+        {
+            errno = 5; // EIO
+            return false;
+        }
+        finally
+        {
+            try { if (File.Exists(koPath)) File.Delete(koPath); } catch { }
+        }
+    }
+
     public bool TryUnloadKernelModule(string modName, out int errno)
     {
         errno = 0;
         if (!Compat.IsLinux() || !IsKernelModuleLoaded(modName)) return true;
-        int rc = NativeSyscallDeleteModule(SYS_delete_module, modName, 0);
+        int rc = NativeSyscallDeleteModule(SYS_delete_module, modName, O_NONBLOCK);
         if (rc != 0)
         {
             errno = Marshal.GetLastWin32Error();
+            if (errno == ERRNO_ENOSYS && File.Exists("/sbin/rmmod"))
+            {
+                var sh = RunProcess("/sbin/rmmod", new[] { modName }, 5000);
+                if (sh.Ok) { errno = 0; return true; }
+            }
             return false;
         }
         return true;
     }
+
+    public bool TryResolveKernelModulePaths(out string cmacPath, out string sdpHdmiPath)
+    {
+        cmacPath = "";
+        sdpHdmiPath = "";
+        if (!Compat.IsLinux()) return false;
+        try
+        {
+            string rel = "";
+            if (File.Exists("/proc/sys/kernel/osrelease"))
+                rel = File.ReadAllText("/proc/sys/kernel/osrelease").Trim();
+            if (string.IsNullOrEmpty(rel))
+            {
+                var un = RunProcess("/bin/uname", new[] { "-r" }, 2000);
+                if (un.Ok) rel = un.Stdout.Trim();
+            }
+            if (string.IsNullOrEmpty(rel)) return false;
+
+            string[] roots = { $"/lib/modules/{rel}/kernel", $"/usr/lib/modules/{rel}/kernel" };
+            foreach (string root in roots)
+            {
+                string c = Path.Combine(root, "crypto", "cmac.ko");
+                if (string.IsNullOrEmpty(cmacPath) && File.Exists(c)) cmacPath = c;
+                string s = Path.Combine(root, "soc", "sdp_hdmi.ko");
+                if (string.IsNullOrEmpty(sdpHdmiPath) && File.Exists(s)) sdpHdmiPath = s;
+            }
+            return !string.IsNullOrEmpty(cmacPath) && !string.IsNullOrEmpty(sdpHdmiPath);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public SdpHdmiDiscoveryPlan DiscoverStage2Kernel(string cmacPath, string sdpHdmiPath) =>
+        SdpHdmiDiscovery.DiscoverFromFiles(cmacPath, sdpHdmiPath, computeSha256: true);
 
     private static void CopyTree(string srcDir, string dstDir)
     {
