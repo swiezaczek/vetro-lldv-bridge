@@ -1,0 +1,15 @@
+{
+  "id": "lldv-bridge",
+  "name": "LLDV & EDID Bridge",
+  "version": "0.1.0-beta.1",
+  "apiVersion": 1,
+  "permissions": ["exec"],
+  "main": "index.js",
+  "description": "Zero-kmod RAM-only HDMI EDID Block 2 Dolby Vision v2 LLDV VSVDB spoofing & eARC-safe HPD pulse for Samsung Tizen 9.",
+  "ui": {
+    "label": "LLDV Bridge"
+  },
+  "controlCenter": {
+    "label": "LLDV Bridge"
+  }
+}
