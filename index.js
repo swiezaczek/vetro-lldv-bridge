@@ -160,6 +160,7 @@ module.exports = function (ctx) {
 
     function start() {
         running = true;
+        lastError = null;
         var cfg = getConfig();
         if (!cfg.enabled) {
             log('started (disabled — 0 RAM, stock EDID)');
@@ -187,8 +188,9 @@ module.exports = function (ctx) {
         });
     }
 
-    function onAgent() {
-        return Promise.resolve();
+    // After a TV restart Vetro starts Shards before its root agent connects, so start() can't run commands yet.
+    function onAgent(up) {
+        return up && running && getConfig().enabled ? start() : Promise.resolve();
     }
 
     function status() {

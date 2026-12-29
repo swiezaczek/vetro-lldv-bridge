@@ -256,6 +256,40 @@ chain = chain.then(function () {
 });
 
 chain = chain.then(function () {
+    return runTest('TV restart: watcher starts once the root agent connects, not when disabled', function () {
+        function boot(enabled) {
+            var agentUp = false;
+            var starts = 0;
+            var plugin = createPlugin({
+                dir: __dirname,
+                config: { get: function () { return { enabled: enabled }; }, set: function () {} },
+                execute: function (cmd) {
+                    if (!agentUp) return Promise.reject(new Error('agent not connected'));
+                    if (cmd.indexOf('systemd-run') >= 0) starts++;
+                    return Promise.resolve({ exit_code: 0, stdout: 'UNIT=inactive\n' });
+                }
+            });
+            return plugin.start().then(function () {
+                assert.strictEqual(starts, 0);
+                return plugin.onAgent(false);
+            }).then(function () {
+                agentUp = true;
+                return plugin.onAgent(true);
+            }).then(function () {
+                assert.strictEqual(plugin.status().lastError, null);
+                return starts;
+            });
+        }
+        return boot(true).then(function (n) {
+            assert.strictEqual(n, 1);
+            return boot(false);
+        }).then(function (n) {
+            assert.strictEqual(n, 0);
+        });
+    });
+});
+
+chain = chain.then(function () {
     return runTest('pack.cjs builds valid .vplugin passing Vetro plugin-host.js checkBundle() well under 528 KB', function () {
         var res = pack.buildBundle(__dirname, { skipBuild: true });
         assert.ok(fs.existsSync(res.outFile), 'dist .vplugin created');
