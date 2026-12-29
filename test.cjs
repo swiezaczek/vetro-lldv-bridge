@@ -152,7 +152,7 @@ chain = chain.then(function () {
         assert.ok(cmd.indexOf('/tmp/vldv.ok') > 0, 'guards against clean-stop sentinel');
         assert.ok(cmd.indexOf('--restore-only') > 0, 'runs helper --restore-only first');
         assert.ok(cmd.indexOf('nsenter -t 1 -m -- umount /lib/firmware/hdmiedid') > 0, 'shell fallback unmounts /lib/firmware/hdmiedid');
-        assert.ok(cmd.indexOf('rmmod vldv_drm') > 0, 'shell fallback unloads Stage 2 module');
+        assert.ok(cmd.indexOf('rmmod vldv_pq vldv_drm') > 0, 'shell fallback unloads both Stage 2 modules');
     });
 });
 

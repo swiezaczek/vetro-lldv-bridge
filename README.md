@@ -21,6 +21,7 @@ Standalone [Vetro](https://github.com/andrearicci93/vetro) Shard for rooted Sams
 
 - **Stage 1 (`v0.1.0-beta.1`, current):** Zero-kmod EDID Block 2 DV v2 LLDV VSVDB + zero-kmod eARC-safe HPD + `VIDIOC_G_EDID` verify.
 - **Stage 2 (`feat/stage2-drm-infoframe`, upcoming):** Opt-in RAM-only `vldv_drm.ko` hook on `sdp_hdmi.ko` (`INFO_FRAME_DRM`) synthesizing synchronized 27-byte CTA-861.3 HDR10 PQ ST.2084 metadata (`EOTF=0x02`, `MaxMDL`/`MaxCLL`) automatically when Dolby Vision VSIF (`00-D0-46`, `Low_Latency=1`) is detected, plus optional custom HDR10 InfoFrame override.
+  `auto-lldv` also loads `vldv_pq.ko` ([`kmod/vldv_pq.c`](kmod/vldv_pq.c)), which makes the picture chip decode PQ while LLDV is arriving. PontusM only. Rebuild it with `kmod/build.sh`.
 
 ## Installation (Vetro Dashboard)
 

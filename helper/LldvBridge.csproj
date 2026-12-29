@@ -12,6 +12,9 @@
     <DebugSymbols>false</DebugSymbols>
   </PropertyGroup>
   <ItemGroup>
+    <EmbeddedResource Include="..\kmod\vldv_pq.ko" LogicalName="vldv_pq.ko" />
+  </ItemGroup>
+  <ItemGroup>
     <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
       <_Parameter1>LldvBridge.Tests</_Parameter1>
     </AssemblyAttribute>

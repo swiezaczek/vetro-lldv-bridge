@@ -74,10 +74,10 @@ function parseJsonLine(stdout) {
 // Quote-free & backslash-free POSIX command safe inside systemd ExecStopPost=/bin/sh -c "..."
 // Runs ONLY when watcher did not exit cleanly (sentinel /tmp/vldv.ok absent):
 // first tries lldv-bridge.dll --restore-only (which takes /tmp/vetro-hdmi-edid.lock and reloads stock EDID),
-// and falls back to pure-shell nsenter umount + rmmod vldv_drm + tmpfs staging cleanup.
+// and falls back to pure-shell nsenter umount + rmmod vldv_pq vldv_drm + tmpfs staging cleanup.
 function buildExecStopPostCommand() {
     return '/bin/sh -c "[ -f ' + CLEAN_SENTINEL_PATH + ' ]||{ d=' + DLL_PATH + ';[ -f $d ]&&' +
-        DOTNET_BIN + ' $d --restore-only||{ nsenter -t 1 -m -- umount /lib/firmware/hdmiedid 2>/dev/null;rmmod vldv_drm 2>/dev/null;rm -rf ' +
+        DOTNET_BIN + ' $d --restore-only||{ nsenter -t 1 -m -- umount /lib/firmware/hdmiedid 2>/dev/null;rmmod vldv_pq vldv_drm 2>/dev/null;rm -rf ' +
         WORK_DIR + '/hdmiedid;};};true"';
 }
 
@@ -371,7 +371,7 @@ function createHelperManager(opts) {
             var cmd = 'if [ -f ' + DLL_PATH + ' ]; then DOTNET_EnableDiagnostics=0 COMPlus_EnableDiagnostics=0 ' +
                 DOTNET_BIN + ' ' + DLL_PATH + ' --restore-only; ' +
                 'else nsenter -t 1 -m -- umount /lib/firmware/hdmiedid 2>/dev/null || true; ' +
-                'rmmod vldv_drm 2>/dev/null || true; rm -rf ' + WORK_DIR + '/hdmiedid; ' +
+                'rmmod vldv_pq vldv_drm 2>/dev/null || true; rm -rf ' + WORK_DIR + '/hdmiedid; ' +
                 'echo \'{"ok":true,"mounted":false,"message":"shell-fallback-restored"}\'; fi';
             return execFn(cmd, 12000).then(function (r) {
                 return parseJsonLine(r && r.stdout) || { ok: false, raw: String((r && r.stdout) || '') };

@@ -153,9 +153,20 @@ internal sealed class FakeLldvSysOps : ILldvSysOps
     public PersistedEdidState? ReadPersistedState() => Persisted;
     public void WritePersistedState(PersistedEdidState state) => Persisted = state;
     public void DeletePersistedStateAndStaging() => Persisted = null;
-    public bool IsKernelModuleLoaded(string modName) => Stage2Loaded;
+    public bool PqLoaded { get; private set; }
+    public int PqLoadCount { get; private set; }
+    public int PqLoadErrno { get; set; }
+    public byte[]? LastPqBytes { get; private set; }
+    public bool IsKernelModuleLoaded(string modName) => modName == PqModule.Name ? PqLoaded : Stage2Loaded;
     public bool TryLoadKernelModule(string modName, byte[] koBytes, out int errno)
     {
+        if (modName == PqModule.Name)
+        {
+            PqLoadCount++;
+            LastPqBytes = koBytes;
+            errno = PqLoadErrno;
+            return PqLoaded = errno == 0;
+        }
         Stage2LoadCount++;
         LastLoadedKoBytes = koBytes;
         if (InjectedLoadErrno != 0)
@@ -169,6 +180,7 @@ internal sealed class FakeLldvSysOps : ILldvSysOps
     }
     public bool TryUnloadKernelModule(string modName, out int errno)
     {
+        if (modName == PqModule.Name) { PqLoaded = false; errno = 0; return true; }
         if (InjectedUnloadErrno != 0 && Stage2Loaded)
         {
             errno = InjectedUnloadErrno;
@@ -805,6 +817,47 @@ internal static class Program
             Assert(threw, "refuses to build module for eARC-only port list");
         });
 
+        Test("vldv_pq.ko template: vermagic, ports (never eARC) and peak from the encoded VSVDB; refuses other SoCs and layouts", () =>
+        {
+            var plan = new SdpHdmiDiscoveryPlan
+            {
+                Ok = true, SocTopology = "pontusm-hrx", Vermagic = "12345678, release SMP preempt mod_unload ARMv7 p2v8 ",
+                PortRegShift = 15, VsifPb0RegOff = 0x11e4, VsifPb1RegOff = 0x11e8,
+                ThisModuleSize = 0x200, ThisModuleNameOffset = 0xc, ThisModuleInitOffset = 0xd8, ThisModuleExitOffset = 0x1d8
+            };
+            byte[] V(string preset) => VsvdbCodec.EncodeV2(DisplayProfile.FromPreset(preset));
+
+            // The peak follows the encoded step, not the label. 1000 and 1100 share a step.
+            Assert(PqModule.PeakTens(V("s90c-1000")) == 104 && PqModule.PeakTens(V("s90c-1100")) == 104, "1000/1100 -> 1037 nits");
+            Assert(PqModule.PeakTens(V("s90c-1300")) == 139 && PqModule.PeakTens(V("s90c-1500")) == 160, "1300 -> 1387, 1500 -> 1605 nits");
+
+            byte[] ko = PqModule.Build(plan, new[] { 1, 2, 3, 4 }, 3, V("s90c-1300"));
+            using var rdr = KoElfStreamReader.OpenBytes(ko, false, out string err);
+            Assert(rdr != null, $"parses ({err})");
+            var mi = rdr!.ParseModInfo();
+            Assert(mi.Any(kv => kv.Key == "name" && kv.Value == PqModule.Name), "name");
+            Assert(mi.Any(kv => kv.Key == "vermagic" && kv.Value == plan.Vermagic), "exact vermagic");
+            byte[] data = rdr.ReadSectionBytes(rdr.FindSection(".data")!);
+            Assert(BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(4, 4)) == 0x0Du, "HDMI 3 (eARC) left out");
+            Assert(BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(8, 4)) == 139u, "peak");
+
+            string Refused(Action<SdpHdmiDiscoveryPlan> change)
+            {
+                var p = new SdpHdmiDiscoveryPlan
+                {
+                    Ok = true, SocTopology = plan.SocTopology, Vermagic = plan.Vermagic, PortRegShift = 15, VsifPb0RegOff = 0x11e4,
+                    VsifPb1RegOff = 0x11e8, ThisModuleSize = 0x200, ThisModuleNameOffset = 0xc, ThisModuleInitOffset = 0xd8, ThisModuleExitOffset = 0x1d8
+                };
+                change(p);
+                try { PqModule.Build(p, new[] { 1 }, 3, V("s90c-1000")); return ""; }
+                catch (InvalidOperationException ex) { return ex.Message; }
+            }
+            Assert(Refused(p => { }) == "", "unchanged plan accepted");
+            Assert(Refused(p => p.SocTopology = "direct-hrx") == "pq-unsupported-soc", "other SoC refused");
+            Assert(Refused(p => p.ThisModuleExitOffset = 0x1e0) == "pq-module-layout-mismatch", "other struct module refused");
+            Assert(Refused(p => p.Vermagic = new string('x', 200)) == "pq-vermagic-too-long", "oversized vermagic refused");
+        });
+
         Test("Stage 2 Controller lifecycle: 0 kmod when off, 0 DATA_RELOAD on Stage 2 changes, fail-closed & clean rmmod", () =>
         {
             string stock = CreateTempStockTree();
@@ -830,15 +883,19 @@ internal static class Program
                 Assert(sys.Stage2DiscoverCount == 1 && sys.Stage2LoadCount == 1 && sys.Stage2UnloadCount == 0, "1 discovery + 1 finit_module");
                 Assert(sys.DataReloadCount == 1, "0 extra DATA_RELOAD when enabling Stage 2!");
 
+                Assert(sys.PqLoaded && sys.PqLoadCount == 1, "vldv_pq loaded with auto-lldv");
+
                 // Steady state 20 ticks -> 0 extra loads, 0 extra DATA_RELOADs
                 for (int i = 0; i < 20; i++) ctrl.Update(cfg, t0.AddSeconds(15 + i * 2));
                 Assert(sys.Stage2LoadCount == 1 && sys.DataReloadCount == 1, "steady state idempotent");
+                Assert(sys.PqLoadCount == 1, "vldv_pq steady state idempotent");
 
                 // Change MaxCLL + switch to force-hdr10 -> clean rmmod + reload in RAM, STILL 0 extra DATA_RELOADs!
                 cfg.MaxCll = 1500;
                 cfg.DrmInfoFrameMode = "force-hdr10";
                 var s3 = ctrl.Update(cfg, t0.AddSeconds(60));
                 Assert(s3.Stage2State == "active" && s3.Stage2Reason == "force-hdr10" && s3.Stage2ModuleLoaded, "force-hdr10 active");
+                Assert(!sys.PqLoaded, "vldv_pq is only for auto-lldv");
                 Assert(sys.Stage2UnloadCount == 1 && sys.Stage2LoadCount == 2, "clean rmmod before reload");
                 Assert(sys.DataReloadCount == 1, "0 extra DATA_RELOAD on MaxCLL / mode change!");
 
@@ -888,6 +945,26 @@ internal static class Program
                 ctrlRange.Update(cfgOc, t0);
                 var sRange = ctrlRange.Update(cfgOc, t0.AddSeconds(11));
                 Assert(sRange.Stage2State == "preflight-blocked" && sRange.Stage2Reason == "runtime-erange-bl-distance", "runtime -ERANGE mapped cleanly");
+
+                // vldv_pq follows the preset, and a failed load is reported once, without retrying every tick
+                var sysPq = new FakeLldvSysOps(stock, stage) { PmState = 1, SourceType = 13 };
+                var ctrlPq = new LldvController(sysPq);
+                var cfgPq = new LldvConfig { Enabled = true, TargetPorts = new[] { 1 }, DrmInfoFrameMode = "auto-lldv" };
+                ctrlPq.Update(cfgPq, t0);
+                ctrlPq.Update(cfgPq, t0.AddSeconds(11));
+                byte[] pq1000 = sysPq.LastPqBytes!;
+                cfgPq.Preset = "s90c-1300";
+                ctrlPq.Update(cfgPq, t0.AddSeconds(20));
+                Assert(sysPq.PqLoadCount == 2 && !sysPq.LastPqBytes!.SequenceEqual(pq1000), "vldv_pq reloaded with the new peak");
+                sysPq.PqLoadErrno = 16;
+                cfgPq.Preset = "s90c-1500";
+                ctrlPq.Update(cfgPq, t0.AddSeconds(30));
+                var sPq = ctrlPq.Update(cfgPq, t0.AddSeconds(40));
+                Assert(sPq.Stage2State == "error" && sPq.Stage2Reason == "pq-finit-module-failed(errno=16)" && sysPq.PqLoadCount == 3, "failed load reported, no spam");
+                cfgPq.Enabled = false;
+                sysPq.PqLoadErrno = 0;
+                ctrlPq.Update(cfgPq, t0.AddSeconds(50));
+                Assert(!sysPq.PqLoaded && !sysPq.Stage2Loaded, "both unloaded when disabled");
 
                 // Clearing targetPorts (or eARC-only [3]) while Stage 2 is loaded MUST unload vldv_drm immediately
                 var sysNoPorts = new FakeLldvSysOps(stock, stage) { PmState = 1, SourceType = 13 };

@@ -115,6 +115,9 @@ internal sealed class LldvController
     private SdpHdmiDiscoveryPlan? _stage2Plan;
     private string _stage2AppliedKey = "";
     private string _stage2FailedKey = "";
+    private string _pqAppliedKey = "";
+    private string _pqFailedKey = "";
+    private string _pqError = "";
     private string _stage2State = "off";
     private string _stage2Reason = "zero-kmod";
     private LldvStatusSnapshot _snapshot;
@@ -157,11 +160,12 @@ internal sealed class LldvController
 
         if (!cfg.Enabled)
         {
-            if (_mounted || _sys.IsFirmwareBindMounted() || !string.IsNullOrEmpty(_appliedTreeSha256) || _sys.IsKernelModuleLoaded(Stage2ModuleName))
+            if (_mounted || _sys.IsFirmwareBindMounted() || !string.IsNullOrEmpty(_appliedTreeSha256) ||
+                _sys.IsKernelModuleLoaded(Stage2ModuleName) || _sys.IsKernelModuleLoaded(PqModule.Name))
             {
                 RestoreAll(pmState, activePort);
             }
-            if (_sys.IsKernelModuleLoaded(Stage2ModuleName))
+            if (_sys.IsKernelModuleLoaded(Stage2ModuleName) || _sys.IsKernelModuleLoaded(PqModule.Name))
             {
                 _stage2State = "error";
                 _stage2Reason = "rmmod-failed";
@@ -287,6 +291,7 @@ internal sealed class LldvController
         if (isStopping == null || !isStopping())
         {
             SyncStage2(cfg, drm27, drmHex, ports);
+            SyncPq(cfg, vsvdb, vsvdbHex, ports);
         }
 
         string activeReason = activePort.HasValue && ports.Contains(activePort.Value)
@@ -297,8 +302,55 @@ internal sealed class LldvController
         return _snapshot;
     }
 
+    private bool TryUnloadPq(out int errno)
+    {
+        errno = 0;
+        _pqAppliedKey = "";
+        _pqFailedKey = "";
+        return !_sys.IsKernelModuleLoaded(PqModule.Name) || _sys.TryUnloadKernelModule(PqModule.Name, out errno);
+    }
+
+    /// <summary>
+    /// auto-lldv only: vldv_drm puts the TV's software in HDR mode, vldv_pq makes the picture chip decode PQ.
+    /// Both are needed. Reloaded when the preset changes, because the chip's peak has to match the VSVDB.
+    /// </summary>
+    private void SyncPq(LldvConfig cfg, byte[] vsvdb, string vsvdbHex, int[] ports)
+    {
+        if (cfg.ParsedDrmMode() != DrmHookMode.AutoLldv || _stage2State != "active" || _stage2Plan == null)
+        {
+            if (!TryUnloadPq(out int e)) { _stage2State = "error"; _stage2Reason = $"pq-rmmod-failed(errno={e})"; }
+            return;
+        }
+
+        string key = $"{vsvdbHex}|{string.Join(",", ports)}|{cfg.EarcPort}";
+        if (key == _pqAppliedKey && _sys.IsKernelModuleLoaded(PqModule.Name)) return;
+        if (key != _pqFailedKey)
+        {
+            if (!TryUnloadPq(out int e)) { _stage2State = "error"; _stage2Reason = $"pq-rmmod-failed(errno={e})"; return; }
+            try
+            {
+                if (_sys.TryLoadKernelModule(PqModule.Name, PqModule.Build(_stage2Plan, ports, cfg.EarcPort, vsvdb), out int err))
+                {
+                    _pqAppliedKey = key;
+                    return;
+                }
+                _pqError = $"pq-finit-module-failed(errno={err})";
+            }
+            catch (InvalidOperationException ex) { _pqError = ex.Message; }
+            _pqFailedKey = key;
+        }
+        _stage2State = "error";
+        _stage2Reason = _pqError;
+    }
+
     private void EnsureStage2Unloaded(string idleState, string idleReason)
     {
+        if (!TryUnloadPq(out int pqErr))
+        {
+            _stage2State = "error";
+            _stage2Reason = $"pq-rmmod-failed(errno={pqErr})";
+            return;
+        }
         if (_sys.IsKernelModuleLoaded(Stage2ModuleName))
         {
             if (!_sys.TryUnloadKernelModule(Stage2ModuleName, out int unloadErr) &&
@@ -618,7 +670,7 @@ internal sealed class LldvController
 
     public bool RestoreAll(int? prePmState = null, int? preActivePort = null, int earcPort = 3)
     {
-        bool ok = true;
+        bool ok = TryUnloadPq(out _);
 
         // Unload Stage 2 module if present
         if (_sys.IsKernelModuleLoaded(Stage2ModuleName))

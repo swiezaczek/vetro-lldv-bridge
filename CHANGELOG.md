@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — Stage 2 picture-chip PQ
+
+### Added
+- `vldv_pq.ko` (`kmod/vldv_pq.c`), loaded with `vldv_drm.ko` in `auto-lldv` mode. PontusM's picture chip reads HDMI packets itself, so without an HDR10 packet on the wire it processed LLDV as SDR. The module selects the chip's TV-supplied PQ mode while LLDV is arriving, with the peak taken from the encoded VSVDB. Registers only.
+
 ## v0.1.0-beta.1 (2026-12-16) — Stage 1 Zero-Kmod EDID Block 2 & HPD Release
 
 ### Added
