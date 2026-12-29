@@ -152,7 +152,7 @@ chain = chain.then(function () {
         assert.ok(cmd.indexOf('/tmp/vldv.ok') > 0, 'guards against clean-stop sentinel');
         assert.ok(cmd.indexOf('--restore-only') > 0, 'runs helper --restore-only first');
         assert.ok(cmd.indexOf('nsenter -t 1 -m -- umount /lib/firmware/hdmiedid') > 0, 'shell fallback unmounts /lib/firmware/hdmiedid');
-        assert.ok(cmd.indexOf('rmmod vldv_drm') > 0, 'shell fallback unloads Stage 2 module');
+        assert.ok(cmd.indexOf('rmmod vldv_pq vldv_drm') > 0, 'shell fallback unloads both Stage 2 modules');
     });
 });
 
@@ -251,6 +251,40 @@ chain = chain.then(function () {
             assert.strictEqual(rRest.statusCode, 200);
             assert.strictEqual(storedCfg.enabled, false);
             assert.strictEqual(unitActive, false);
+        });
+    });
+});
+
+chain = chain.then(function () {
+    return runTest('TV restart: watcher starts once the root agent connects, not when disabled', function () {
+        function boot(enabled) {
+            var agentUp = false;
+            var starts = 0;
+            var plugin = createPlugin({
+                dir: __dirname,
+                config: { get: function () { return { enabled: enabled }; }, set: function () {} },
+                execute: function (cmd) {
+                    if (!agentUp) return Promise.reject(new Error('agent not connected'));
+                    if (cmd.indexOf('systemd-run') >= 0) starts++;
+                    return Promise.resolve({ exit_code: 0, stdout: 'UNIT=inactive\n' });
+                }
+            });
+            return plugin.start().then(function () {
+                assert.strictEqual(starts, 0);
+                return plugin.onAgent(false);
+            }).then(function () {
+                agentUp = true;
+                return plugin.onAgent(true);
+            }).then(function () {
+                assert.strictEqual(plugin.status().lastError, null);
+                return starts;
+            });
+        }
+        return boot(true).then(function (n) {
+            assert.strictEqual(n, 1);
+            return boot(false);
+        }).then(function (n) {
+            assert.strictEqual(n, 0);
         });
     });
 });
